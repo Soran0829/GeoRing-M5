@@ -5,14 +5,31 @@
   const DEFAULT_CENTER = [35.681236, 139.767125];
 
   const osmLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    maxZoom: 20,
+    maxNativeZoom: 19,
+    maxZoom: 22,
     attribution: "&copy; OpenStreetMap contributors",
   });
+
+  const gsiStdLayer = L.tileLayer("https://cyberjapandata.gsi.go.jp/xyz/std/{z}/{x}/{y}.png", {
+    maxNativeZoom: 18,
+    maxZoom: 22,
+    attribution: "&copy; 国土地理院",
+  });
+
+  const gsiPhotoLayer = L.tileLayer(
+    "https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg",
+    {
+      maxNativeZoom: 18,
+      maxZoom: 22,
+      attribution: "&copy; 国土地理院",
+    }
+  );
 
   const satelliteLayer = L.tileLayer(
     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     {
-      maxZoom: 19,
+      maxNativeZoom: 17,
+      maxZoom: 22,
       attribution: "Tiles &copy; Esri",
     }
   );
@@ -20,10 +37,18 @@
   const map = L.map("map", {
     center: DEFAULT_CENTER,
     zoom: 17,
+    maxZoom: 22,
     layers: [osmLayer],
   });
 
-  L.control.layers({ "標準地図 (OSM)": osmLayer, "航空写真": satelliteLayer }).addTo(map);
+  L.control
+    .layers({
+      "標準地図 (OSM)": osmLayer,
+      "地理院地図 (標準)": gsiStdLayer,
+      "地理院 航空写真 (日本)": gsiPhotoLayer,
+      "Esri 航空写真": satelliteLayer,
+    })
+    .addTo(map);
 
   // State
   let uiWs = null;
