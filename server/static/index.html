@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>M5StickC Plus2 GPS リアルタイム管理画面</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Control Sidebar -->
+    <aside class="sidebar">
+      <header class="brand-header">
+        <div>
+          <h1>M5 GPS Tracker</h1>
+          <p class="subtitle">M5StickC Plus2 リアルタイム位置＆円形エリア管理</p>
+        </div>
+        <span id="m5StatusBadge" class="badge badge-offline">M5 未接続</span>
+      </header>
+
+      <!-- In-Zone Alert Banner -->
+      <div id="alertBanner" class="alert-banner hidden">
+        <div class="alert-title">範囲内に侵入中（ブザー鳴動）</div>
+        <div id="alertDetail" class="alert-detail"></div>
+      </div>
+
+      <!-- Server Connection Info -->
+      <section class="card">
+        <div class="card-title-row">
+          <h2>PCサーバー接続先</h2>
+          <span id="wsUiBadge" class="pill pill-muted">UI接続中...</span>
+        </div>
+        <div id="serverIpList" class="ip-list">検出中...</div>
+        <p class="hint">
+          Windowsモバイルホットスポット(2.4GHz)使用時は通常 <code>192.168.137.1</code> になります。
+        </p>
+      </section>
+
+      <!-- Live Telemetry -->
+      <section class="card">
+        <div class="card-title-row">
+          <h2>リアルタイム状態</h2>
+          <span id="lastSeenText" class="mono small-muted">--:--:--</span>
+        </div>
+        <div class="telemetry-grid">
+          <div class="metric">
+            <span class="metric-label">GPS測位 / 衛星</span>
+            <span id="metricFix" class="metric-value">未測位 (0)</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">最寄り円までの距離</span>
+            <span id="metricDist" class="metric-value">-- m</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">緯度 (Lat)</span>
+            <span id="metricLat" class="metric-value mono">--</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">経度 (Lon)</span>
+            <span id="metricLon" class="metric-value mono">--</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">速度 / 精度(HDOP)</span>
+            <span id="metricSpeedHdop" class="metric-value">--</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">電源 / GPS UART</span>
+            <span id="metricBatteryUart" class="metric-value">--</span>
+          </div>
+        </div>
+
+        <div class="button-row">
+          <button id="buzzerTestBtn" class="btn btn-primary">ブザーテスト鳴動</button>
+          <button id="muteToggleBtn" class="btn btn-outline">M5ミュート: OFF</button>
+        </div>
+      </section>
+
+      <!-- Map Interaction Modes -->
+      <section class="card">
+        <div class="card-title-row">
+          <h2>円形範囲（ジオフェンス）登録</h2>
+        </div>
+
+        <div class="mode-toggle-row">
+          <button id="modePickZoneBtn" class="btn btn-mode active" type="button">
+            地図クリックで円を配置
+          </button>
+          <button id="modeSimBtn" class="btn btn-mode" type="button">
+            仮想GPS移動テスト
+          </button>
+        </div>
+        <p id="modeHintText" class="hint">
+          地図上をクリックすると中心座標が自動入力され、青いプレビュー円が表示されます。
+        </p>
+
+        <form id="zoneForm" class="zone-form">
+          <label class="field">
+            <span>エリア名</span>
+            <input id="zoneNameInput" type="text" placeholder="例: 危険エリアA / 集合地点" required maxlength="60" />
+          </label>
+
+          <div class="field-row">
+            <label class="field">
+              <span>中心緯度 (Lat)</span>
+              <input id="zoneLatInput" type="number" step="0.000001" required placeholder="35.681236" />
+            </label>
+            <label class="field">
+              <span>中心経度 (Lon)</span>
+              <input id="zoneLonInput" type="number" step="0.000001" required placeholder="139.767125" />
+            </label>
+          </div>
+
+          <label class="field">
+            <div class="field-label-row">
+              <span>半径 (m)</span>
+              <strong id="radiusValueLabel" class="accent-text">20 m</strong>
+            </div>
+            <input id="zoneRadiusRange" type="range" min="5" max="500" step="1" value="20" />
+            <input id="zoneRadiusInput" type="number" min="1" max="50000" step="1" value="20" />
+          </label>
+
+          <button type="submit" class="btn btn-dark full-width">
+            ＋ この円形範囲を登録してM5へ同期
+          </button>
+        </form>
+      </section>
+
+      <!-- Registered Zones List -->
+      <section class="card">
+        <div class="card-title-row">
+          <h2>登録済みエリア</h2>
+          <span id="zoneCountBadge" class="pill">0件</span>
+        </div>
+        <div id="zoneList" class="zone-list">
+          <p class="empty-note">まだ範囲が登録されていません。地図をクリックして追加してください。</p>
+        </div>
+      </section>
+
+      <!-- Map & Log Tools -->
+      <section class="card">
+        <h2>地図・ログ操作</h2>
+        <label class="checkbox-row">
+          <input id="autoFollowCheck" type="checkbox" checked />
+          <span>M5の現在位置を自動で画面中央に追従</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="pcBeepCheck" type="checkbox" />
+          <span>範囲侵入時にPCブラウザからも通知音を鳴らす</span>
+        </label>
+        <div class="button-row">
+          <button id="locatePcBtn" class="btn btn-outline" type="button">PC現在地へ移動</button>
+          <button id="clearTrackBtn" class="btn btn-outline" type="button">軌跡クリア</button>
+        </div>
+        <div class="button-row">
+          <a href="/api/history.csv" class="btn btn-outline full-width link-btn" download>
+            GPS履歴をCSVダウンロード
+          </a>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Interactive Map -->
+    <main class="map-container">
+      <div id="map"></div>
+      <div id="mapFloatingBanner" class="map-floating-banner hidden"></div>
+      <div id="toast" class="toast hidden"></div>
+    </main>
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

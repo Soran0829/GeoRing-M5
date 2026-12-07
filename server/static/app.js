@@ -1,0 +1,526 @@
+(() => {
+  "use strict";
+
+  // Default view: Tokyo Station until GPS fix or PC geolocation updates it
+  const DEFAULT_CENTER = [35.681236, 139.767125];
+
+  const osmLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 20,
+    attribution: "&copy; OpenStreetMap contributors",
+  });
+
+  const satelliteLayer = L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    {
+      maxZoom: 19,
+      attribution: "Tiles &copy; Esri",
+    }
+  );
+
+  const map = L.map("map", {
+    center: DEFAULT_CENTER,
+    zoom: 17,
+    layers: [osmLayer],
+  });
+
+  L.control.layers({ "標準地図 (OSM)": osmLayer, "航空写真": satelliteLayer }).addTo(map);
+
+  // State
+  let uiWs = null;
+  let interactionMode = "zone"; // "zone" | "simulate"
+  let zones = [];
+  let latestDevice = null;
+  let hasCenteredOnDevice = false;
+  let lastBeepAt = 0;
+
+  // Map layers
+  const zoneLayers = new Map();
+  let previewCircle = null;
+  let previewMarker = null;
+  let deviceMarker = null;
+  let trackPolyline = L.polyline([], {
+    color: "#2563eb",
+    weight: 4,
+    opacity: 0.85,
+  }).addTo(map);
+
+  // DOM elements
+  const m5StatusBadge = document.getElementById("m5StatusBadge");
+  const wsUiBadge = document.getElementById("wsUiBadge");
+  const serverIpList = document.getElementById("serverIpList");
+  const alertBanner = document.getElementById("alertBanner");
+  const alertDetail = document.getElementById("alertDetail");
+  const lastSeenText = document.getElementById("lastSeenText");
+  const metricFix = document.getElementById("metricFix");
+  const metricDist = document.getElementById("metricDist");
+  const metricLat = document.getElementById("metricLat");
+  const metricLon = document.getElementById("metricLon");
+  const metricSpeedHdop = document.getElementById("metricSpeedHdop");
+  const metricBatteryUart = document.getElementById("metricBatteryUart");
+
+  const buzzerTestBtn = document.getElementById("buzzerTestBtn");
+  const muteToggleBtn = document.getElementById("muteToggleBtn");
+  const modePickZoneBtn = document.getElementById("modePickZoneBtn");
+  const modeSimBtn = document.getElementById("modeSimBtn");
+  const modeHintText = document.getElementById("modeHintText");
+  const mapFloatingBanner = document.getElementById("mapFloatingBanner");
+
+  const zoneForm = document.getElementById("zoneForm");
+  const zoneNameInput = document.getElementById("zoneNameInput");
+  const zoneLatInput = document.getElementById("zoneLatInput");
+  const zoneLonInput = document.getElementById("zoneLonInput");
+  const zoneRadiusRange = document.getElementById("zoneRadiusRange");
+  const zoneRadiusInput = document.getElementById("zoneRadiusInput");
+  const radiusValueLabel = document.getElementById("radiusValueLabel");
+  const zoneListEl = document.getElementById("zoneList");
+  const zoneCountBadge = document.getElementById("zoneCountBadge");
+
+  const autoFollowCheck = document.getElementById("autoFollowCheck");
+  const pcBeepCheck = document.getElementById("pcBeepCheck");
+  const locatePcBtn = document.getElementById("locatePcBtn");
+  const clearTrackBtn = document.getElementById("clearTrackBtn");
+  const toastEl = document.getElementById("toast");
+
+  let toastTimer = null;
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.add("hidden"), 2600);
+  }
+
+  function playBrowserBeep() {
+    if (!pcBeepCheck.checked) return;
+    const now = Date.now();
+    if (now - lastBeepAt < 1200) return;
+    lastBeepAt = now;
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = 1800;
+      gain.gain.value = 0.12;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.18);
+    } catch (_) {}
+  }
+
+  function setInteractionMode(mode) {
+    interactionMode = mode;
+    modePickZoneBtn.classList.toggle("active", mode === "zone");
+    modeSimBtn.classList.toggle("active", mode === "simulate");
+
+    if (mode === "zone") {
+      modeHintText.textContent =
+        "地図上をクリックすると中心座標が自動入力され、青いプレビュー円が表示されます。";
+      mapFloatingBanner.classList.add("hidden");
+    } else {
+      modeHintText.textContent =
+        "地図上をクリックすると仮想M5Stackをその座標へ移動させ、範囲判定をテストできます。";
+      mapFloatingBanner.textContent = "仮想GPS移動テスト中：地図をクリックして移動";
+      mapFloatingBanner.classList.remove("hidden");
+    }
+  }
+
+  modePickZoneBtn.addEventListener("click", () => setInteractionMode("zone"));
+  modeSimBtn.addEventListener("click", () => setInteractionMode("simulate"));
+
+  function updatePreviewCircle() {
+    const lat = parseFloat(zoneLatInput.value);
+    const lon = parseFloat(zoneLonInput.value);
+    const radius = parseFloat(zoneRadiusInput.value) || 20;
+    radiusValueLabel.textContent = `${Math.round(radius)} m`;
+
+    if (Number.isNaN(lat) || Number.isNaN(lon)) return;
+
+    if (!previewCircle) {
+      previewCircle = L.circle([lat, lon], {
+        radius,
+        color: "#2563eb",
+        weight: 2,
+        dashArray: "6 6",
+        fillColor: "#3b82f6",
+        fillOpacity: 0.14,
+      }).addTo(map);
+      previewMarker = L.circleMarker([lat, lon], {
+        radius: 5,
+        color: "#1d4ed8",
+        fillColor: "#ffffff",
+        fillOpacity: 1,
+        weight: 2,
+      }).addTo(map);
+    } else {
+      previewCircle.setLatLng([lat, lon]).setRadius(radius);
+      previewMarker.setLatLng([lat, lon]);
+    }
+  }
+
+  function clearPreviewCircle() {
+    if (previewCircle) {
+      map.removeLayer(previewCircle);
+      previewCircle = null;
+    }
+    if (previewMarker) {
+      map.removeLayer(previewMarker);
+      previewMarker = null;
+    }
+  }
+
+  zoneRadiusRange.addEventListener("input", () => {
+    zoneRadiusInput.value = zoneRadiusRange.value;
+    updatePreviewCircle();
+  });
+
+  zoneRadiusInput.addEventListener("input", () => {
+    const val = parseFloat(zoneRadiusInput.value);
+    if (!Number.isNaN(val)) {
+      zoneRadiusRange.value = Math.min(500, Math.max(5, val));
+    }
+    updatePreviewCircle();
+  });
+
+  zoneLatInput.addEventListener("input", updatePreviewCircle);
+  zoneLonInput.addEventListener("input", updatePreviewCircle);
+
+  map.on("click", async (ev) => {
+    const { lat, lng } = ev.latlng;
+    if (interactionMode === "zone") {
+      zoneLatInput.value = lat.toFixed(6);
+      zoneLonInput.value = lng.toFixed(6);
+      if (!zoneNameInput.value.trim()) {
+        zoneNameInput.value = `エリア ${zones.length + 1}`;
+      }
+      updatePreviewCircle();
+    } else {
+      try {
+        await fetch("/api/simulate/position", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ lat, lon: lng }),
+        });
+      } catch (err) {
+        showToast("仮想位置の送信に失敗しました");
+      }
+    }
+  });
+
+  // Form submit: Create circular zone
+  zoneForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const name = zoneNameInput.value.trim();
+    const lat = parseFloat(zoneLatInput.value);
+    const lon = parseFloat(zoneLonInput.value);
+    const radius_m = parseFloat(zoneRadiusInput.value);
+
+    if (!name || Number.isNaN(lat) || Number.isNaN(lon) || Number.isNaN(radius_m)) {
+      showToast("エリア名・座標・半径を正しく入力してください");
+      return;
+    }
+
+    try {
+      const res = await fetch("/api/zones", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, lat, lon, radius_m, enabled: true }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      zoneNameInput.value = "";
+      clearPreviewCircle();
+      showToast(`「${name}」を登録し、M5へ同期しました`);
+    } catch (_) {
+      showToast("エリア登録に失敗しました");
+    }
+  });
+
+  // Remote buzzer test
+  buzzerTestBtn.addEventListener("click", async () => {
+    try {
+      const res = await fetch("/api/buzzer/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ freq: 2400, duration_ms: 400 }),
+      });
+      const data = await res.json();
+      if (data.sent) {
+        showToast("M5Stackへブザー鳴動コマンドを送信しました");
+      } else {
+        showToast("M5Stackが未接続のため送信できませんでした");
+      }
+    } catch (_) {
+      showToast("ブザー送信エラー");
+    }
+  });
+
+  // Remote mute toggle
+  muteToggleBtn.addEventListener("click", async () => {
+    const nextMuted = !(latestDevice && latestDevice.muted);
+    try {
+      await fetch("/api/buzzer/mute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ muted: nextMuted }),
+      });
+      showToast(nextMuted ? "M5ブザーをミュートに設定しました" : "M5ブザーのミュートを解除しました");
+    } catch (_) {
+      showToast("ミュート設定エラー");
+    }
+  });
+
+  // Locate PC via browser Geolocation API
+  locatePcBtn.addEventListener("click", () => {
+    if (!navigator.geolocation) {
+      showToast("このブラウザでは位置情報取得が利用できません");
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        map.setView([pos.coords.latitude, pos.coords.longitude], 18);
+        showToast("現在地付近へ移動しました");
+      },
+      () => showToast("位置情報の取得が許可されませんでした"),
+      { enableHighAccuracy: true, timeout: 6000 }
+    );
+  });
+
+  // Clear track history
+  clearTrackBtn.addEventListener("click", async () => {
+    if (!confirm("保存されているGPS移動軌跡をすべてクリアしますか？")) return;
+    try {
+      await fetch("/api/history", { method: "DELETE" });
+      trackPolyline.setLatLngs([]);
+      showToast("軌跡をクリアしました");
+    } catch (_) {
+      showToast("クリアに失敗しました");
+    }
+  });
+
+  function renderServerIps(ips) {
+    if (!ips || ips.length === 0) {
+      serverIpList.innerHTML = `<span class="ip-chip">localhost:8000</span>`;
+      return;
+    }
+    serverIpList.innerHTML = ips
+      .map((ip) => {
+        const isHotspot = ip === "192.168.137.1";
+        const tag = isHotspot ? " (ホットスポット)" : "";
+        return `<span class="ip-chip ${isHotspot ? "hotspot" : ""}">${ip}:8000${tag}</span>`;
+      })
+      .join("");
+  }
+
+  function renderZones() {
+    zoneCountBadge.textContent = `${zones.length}件`;
+    const matchedSet = new Set((latestDevice && latestDevice.matched_zone_ids) || []);
+
+    // Clear old leaflet circles
+    for (const layer of zoneLayers.values()) {
+      map.removeLayer(layer);
+    }
+    zoneLayers.clear();
+
+    if (zones.length === 0) {
+      zoneListEl.innerHTML =
+        `<p class="empty-note">まだ範囲が登録されていません。地図をクリックして追加してください。</p>`;
+      return;
+    }
+
+    zones.forEach((z) => {
+      const isMatched = matchedSet.has(z.id);
+      const color = !z.enabled ? "#9ca3af" : isMatched ? "#dc2626" : "#2563eb";
+      const circle = L.circle([z.lat, z.lon], {
+        radius: z.radius_m,
+        color,
+        weight: isMatched ? 3 : 2,
+        fillColor: color,
+        fillOpacity: !z.enabled ? 0.06 : isMatched ? 0.28 : 0.14,
+      })
+        .bindTooltip(`${escapeHtml(z.name)} (半径 ${z.radius_m}m)`, { direction: "top" })
+        .addTo(map);
+      zoneLayers.set(z.id, circle);
+    });
+
+    zoneListEl.innerHTML = zones
+      .map((z) => {
+        const isMatched = matchedSet.has(z.id);
+        return `
+          <div class="zone-item ${isMatched ? "matched" : ""}" data-id="${z.id}">
+            <div class="zone-item-header">
+              <span class="zone-item-title">${escapeHtml(z.name)} (${Math.round(z.radius_m)}m)</span>
+              <span class="pill ${z.enabled ? "" : "pill-muted"}">${z.enabled ? "有効" : "停止中"}</span>
+            </div>
+            <div class="zone-item-meta">${z.lat.toFixed(6)}, ${z.lon.toFixed(6)}</div>
+            <div class="zone-item-actions">
+              <button class="btn btn-outline js-focus-zone" data-id="${z.id}">表示</button>
+              <button class="btn btn-outline js-toggle-zone" data-id="${z.id}">
+                ${z.enabled ? "無効化" : "有効化"}
+              </button>
+              <button class="btn btn-danger js-delete-zone" data-id="${z.id}">削除</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    zoneListEl.querySelectorAll(".js-focus-zone").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const z = zones.find((item) => item.id === Number(btn.dataset.id));
+        if (z) map.setView([z.lat, z.lon], 18);
+      });
+    });
+
+    zoneListEl.querySelectorAll(".js-toggle-zone").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const z = zones.find((item) => item.id === Number(btn.dataset.id));
+        if (!z) return;
+        await fetch(`/api/zones/${z.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: !z.enabled }),
+        });
+      });
+    });
+
+    zoneListEl.querySelectorAll(".js-delete-zone").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = Number(btn.dataset.id);
+        await fetch(`/api/zones/${id}`, { method: "DELETE" });
+        showToast("エリアを削除しました");
+      });
+    });
+  }
+
+  function renderDevice(device, appendToTrack = false) {
+    latestDevice = device;
+
+    if (device.connected) {
+      m5StatusBadge.textContent = "M5 オンライン";
+      m5StatusBadge.className = "badge badge-online";
+    } else if (device.simulated) {
+      m5StatusBadge.textContent = "シミュレーター";
+      m5StatusBadge.className = "badge badge-sim";
+    } else {
+      m5StatusBadge.textContent = "M5 未接続";
+      m5StatusBadge.className = "badge badge-offline";
+    }
+
+    muteToggleBtn.textContent = device.muted ? "M5ミュート: ON" : "M5ミュート: OFF";
+
+    if (device.last_seen_at) {
+      const dt = new Date(device.last_seen_at);
+      lastSeenText.textContent = dt.toLocaleTimeString("ja-JP");
+    }
+
+    metricFix.textContent = device.fix
+      ? `測位OK (${device.sats}衛星)`
+      : `探索中 (${device.sats || 0}衛星)`;
+    metricLat.textContent = device.lat != null ? device.lat.toFixed(6) : "--";
+    metricLon.textContent = device.lon != null ? device.lon.toFixed(6) : "--";
+    metricSpeedHdop.textContent = `${(device.speed_kmh ?? 0).toFixed(1)} km/h / ${
+      device.hdop != null ? device.hdop.toFixed(1) : "--"
+    }`;
+
+    const bat = device.battery != null ? `${device.battery}%` : "--";
+    const uart = device.uart || "--";
+    metricBatteryUart.textContent = `${bat} / ${uart}`;
+
+    if (device.nearest_distance_m != null) {
+      metricDist.textContent = `${device.nearest_distance_m.toFixed(1)} m`;
+    } else {
+      metricDist.textContent = "-- m";
+    }
+
+    if (device.in_zone) {
+      alertBanner.classList.remove("hidden");
+      alertDetail.textContent = device.nearest_zone_name
+        ? `対象: ${device.nearest_zone_name}（中心から ${device.nearest_distance_m?.toFixed(1)} m）`
+        : "設定した円形エリア内に入っています";
+      playBrowserBeep();
+    } else {
+      alertBanner.classList.add("hidden");
+    }
+
+    if (device.fix && device.lat != null && device.lon != null) {
+      const latlng = [device.lat, device.lon];
+      const markerColor = device.in_zone ? "#dc2626" : "#2563eb";
+      if (!deviceMarker) {
+        deviceMarker = L.circleMarker(latlng, {
+          radius: 9,
+          color: "#ffffff",
+          weight: 3,
+          fillColor: markerColor,
+          fillOpacity: 1,
+        })
+          .bindTooltip(escapeHtml(device.device_id || "M5StickC Plus2"))
+          .addTo(map);
+      } else {
+        deviceMarker.setLatLng(latlng).setStyle({ fillColor: markerColor });
+      }
+
+      if (appendToTrack) {
+        trackPolyline.addLatLng(latlng);
+      }
+
+      if (autoFollowCheck.checked || !hasCenteredOnDevice) {
+        map.panTo(latlng, { animate: true });
+        hasCenteredOnDevice = true;
+      }
+    }
+
+    renderZones();
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function connectUiWebSocket() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${location.host}/ws/ui`;
+    uiWs = new WebSocket(url);
+
+    uiWs.onopen = () => {
+      wsUiBadge.textContent = "リアルタイム同期中";
+      wsUiBadge.className = "pill";
+    };
+
+    uiWs.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "snapshot") {
+          renderServerIps(msg.server_ips);
+          zones = msg.zones || [];
+          const historyLatLngs = (msg.history || []).map((p) => [p.lat, p.lon]);
+          trackPolyline.setLatLngs(historyLatLngs);
+          renderDevice(msg.device, false);
+          if (zones.length > 0 && !(msg.device && msg.device.fix)) {
+            map.setView([zones[0].lat, zones[0].lon], 17);
+          }
+        } else if (msg.type === "zones") {
+          zones = msg.zones || [];
+          renderZones();
+        } else if (msg.type === "position") {
+          renderDevice(msg.device, Boolean(msg.point));
+        } else if (msg.type === "device") {
+          renderDevice(msg.device, false);
+        } else if (msg.type === "history_cleared") {
+          trackPolyline.setLatLngs([]);
+        }
+      } catch (_) {}
+    };
+
+    uiWs.onclose = () => {
+      wsUiBadge.textContent = "再接続中...";
+      wsUiBadge.className = "pill pill-muted";
+      setTimeout(connectUiWebSocket, 2000);
+    };
+  }
+
+  connectUiWebSocket();
+})();
