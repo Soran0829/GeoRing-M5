@@ -266,7 +266,7 @@
       const res = await fetch("/api/buzzer/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ freq: 2400, duration_ms: 400 }),
+        body: JSON.stringify({ freq: 4000, duration_ms: 400 }),
       });
       const data = await res.json();
       if (data.sent) {

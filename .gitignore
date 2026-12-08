@@ -6,6 +6,7 @@ server/.venv/
 
 # Local SQLite database & GPS logs
 server/data/
+logs/
 *.db
 *.db-journal
 *.csv

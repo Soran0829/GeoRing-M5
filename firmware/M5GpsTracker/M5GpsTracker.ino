@@ -27,10 +27,10 @@ struct UartProfile {
 };
 
 static const UartProfile UART_PROFILES[] = {
-  {33, 32, 9600,   "G33/32 9600"},    // M5StickC Plus2 Grove + Unit GPS (AT6558)
   {33, 32, 115200, "G33/32 115k"},    // M5StickC Plus2 Grove + Unit GPS v1.1 (AT6668)
-  {32, 33, 9600,   "G32/33 9600"},    // Swapped Grove RX/TX 9600
+  {33, 32, 9600,   "G33/32 9600"},    // M5StickC Plus2 Grove + Unit GPS (AT6558)
   {32, 33, 115200, "G32/33 115k"},    // Swapped Grove RX/TX 115200
+  {32, 33, 9600,   "G32/33 9600"},    // Swapped Grove RX/TX 9600
   {36, 26, 9600,   "H36/26 9600"},    // Top header fallback A
   {26, 0,  9600,   "H26/00 9600"},    // Top header fallback B
 };
@@ -254,8 +254,8 @@ void handleServerMessage(const String& payload) {
       }
     }
   } else if (strcmp(type, "buzzer_test") == 0) {
-    int freq = doc["freq"] | 2400;
-    int dur = doc["duration_ms"] | 350;
+    int freq = doc["freq"] | 4000;
+    int dur = doc["duration_ms"] | 400;
     M5.Speaker.tone(freq, dur);
   } else if (strcmp(type, "mute") == 0) {
     buzzerMuted = doc["muted"] | false;
@@ -435,7 +435,7 @@ void setup() {
   webSocket.setReconnectInterval(3000);
   webSocket.enableHeartbeat(15000, 3000, 2);
 
-  M5.Speaker.tone(1500, 120);
+  M5.Speaker.tone(4000, 120);
   renderDisplay();
 }
 
@@ -467,8 +467,8 @@ void loop() {
   }
   if (M5.BtnB.wasReleased()) {
     if (!btnBLongHandled) {
-      // Short press: buzzer test
-      M5.Speaker.tone(2400, 250);
+      // Short press: buzzer test at resonant 4000Hz
+      M5.Speaker.tone(4000, 350);
     }
     btnBLongHandled = false;
   }
@@ -480,13 +480,13 @@ void loop() {
     inZone = false;
   }
 
-  // Buzzer alert pattern when inside circular zone
+  // High-SPL buzzer alert pattern (4000Hz / 3400Hz resonant frequencies)
   uint32_t now = millis();
   if (inZone && !buzzerMuted) {
-    if (now - lastBeepMs >= 850) {
+    if (now - lastBeepMs >= 550) {
       lastBeepMs = now;
       beepToneToggle = !beepToneToggle;
-      M5.Speaker.tone(beepToneToggle ? 2400 : 1800, 180);
+      M5.Speaker.tone(beepToneToggle ? 4000 : 3400, 260);
     }
   }
 

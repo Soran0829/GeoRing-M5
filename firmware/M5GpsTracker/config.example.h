@@ -28,6 +28,6 @@ static const uint32_t MANUAL_GPS_BAUD = 9600;
 
 // 4. 動作パラメータ
 static const uint32_t SEND_INTERVAL_MS = 1000;
-static const uint8_t SPEAKER_VOLUME = 140;
+static const uint8_t SPEAKER_VOLUME = 255;
 static const int MIN_FIX_SATS = 3;
 static const double MAX_VALID_HDOP = 10.0;
