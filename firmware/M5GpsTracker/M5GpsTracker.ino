@@ -36,7 +36,17 @@ static const UartProfile UART_PROFILES[] = {
 };
 static const size_t UART_PROFILE_COUNT = sizeof(UART_PROFILES) / sizeof(UART_PROFILES[0]);
 
+struct BufferedPoint {
+  double lat;
+  double lon;
+  uint8_t sats;
+  float hdop;
+  float speedKmh;
+  uint32_t capturedMs;
+};
+
 static const int MAX_ZONES = 16;
+static const int MAX_OFFLINE_BUFFER = 60;
 static const double EARTH_RADIUS_M = 6371000.0;
 
 // ============================================================
@@ -51,6 +61,12 @@ M5Canvas canvas(&M5.Display);
 CircleZone zones[MAX_ZONES];
 int zoneCount = 0;
 double hysteresisM = 3.0;
+
+BufferedPoint offlineBuffer[MAX_OFFLINE_BUFFER];
+int offlineHead = 0;
+int offlineCount = 0;
+uint32_t lastOfflineCaptureMs = 0;
+bool pendingBatchFlush = false;
 
 bool wsConnected = false;
 bool inZone = false;
@@ -265,12 +281,83 @@ void handleServerMessage(const String& payload) {
   }
 }
 
+void pushOfflinePoint(double lat, double lon, int sats, double hdop, double speedKmh) {
+  int idx = (offlineHead + offlineCount) % MAX_OFFLINE_BUFFER;
+  if (offlineCount == MAX_OFFLINE_BUFFER) {
+    offlineHead = (offlineHead + 1) % MAX_OFFLINE_BUFFER;
+  } else {
+    offlineCount++;
+  }
+  offlineBuffer[idx].lat = lat;
+  offlineBuffer[idx].lon = lon;
+  offlineBuffer[idx].sats = (uint8_t)min(max(sats, 0), 255);
+  offlineBuffer[idx].hdop = (float)hdop;
+  offlineBuffer[idx].speedKmh = (float)speedKmh;
+  offlineBuffer[idx].capturedMs = millis();
+}
+
+void flushOfflineBatchIfNeeded() {
+  if (!wsConnected || !pendingBatchFlush || offlineCount <= 0) {
+    pendingBatchFlush = false;
+    return;
+  }
+
+  JsonDocument doc;
+  doc["type"] = "pos_batch";
+  doc["device_id"] = DEVICE_ID;
+  JsonArray pts = doc["points"].to<JsonArray>();
+
+  uint32_t nowMs = millis();
+  int take = min(offlineCount, 15);
+  for (int i = 0; i < take; i++) {
+    const auto& p = offlineBuffer[(offlineHead + i) % MAX_OFFLINE_BUFFER];
+    JsonObject obj = pts.add<JsonObject>();
+    obj["lat"] = p.lat;
+    obj["lon"] = p.lon;
+    obj["sats"] = p.sats;
+    obj["hdop"] = p.hdop;
+    obj["speed_kmh"] = p.speedKmh;
+    obj["age_ms"] = nowMs - p.capturedMs;
+  }
+
+  String out;
+  serializeJson(doc, out);
+  webSocket.sendTXT(out);
+
+  offlineHead = (offlineHead + take) % MAX_OFFLINE_BUFFER;
+  offlineCount -= take;
+  if (offlineCount <= 0) {
+    offlineCount = 0;
+    pendingBatchFlush = false;
+  }
+}
+
+String buildWebSocketPath() {
+  String path = String(SERVER_WS_PATH) + "?device_id=" + String(DEVICE_ID);
+  if (strlen(SERVER_API_TOKEN) > 0) {
+    path += "&token=" + String(SERVER_API_TOKEN);
+  }
+  return path;
+}
+
+void connectWebSocket() {
+  String path = buildWebSocketPath();
+  if (SERVER_USE_TLS) {
+    webSocket.beginSSL(SERVER_HOST, SERVER_PORT, path.c_str());
+  } else {
+    webSocket.begin(SERVER_HOST, SERVER_PORT, path.c_str());
+  }
+}
+
 void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_CONNECTED:
       wsConnected = true;
-      Serial.println("[WS] Connected to PC server");
+      Serial.println("[WS] Connected to server");
       webSocket.sendTXT("{\"type\":\"request_zones\"}");
+      if (offlineCount > 0) {
+        pendingBatchFlush = true;
+      }
       break;
     case WStype_DISCONNECTED:
       wsConnected = false;
@@ -430,7 +517,7 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 
-  webSocket.begin(SERVER_HOST, SERVER_PORT, SERVER_WS_PATH);
+  connectWebSocket();
   webSocket.onEvent(onWebSocketEvent);
   webSocket.setReconnectInterval(3000);
   webSocket.enableHeartbeat(15000, 3000, 2);
@@ -463,7 +550,7 @@ void loop() {
     WiFi.disconnect();
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     webSocket.disconnect();
-    webSocket.begin(SERVER_HOST, SERVER_PORT, SERVER_WS_PATH);
+    connectWebSocket();
   }
   if (M5.BtnB.wasReleased()) {
     if (!btnBLongHandled) {
@@ -490,10 +577,21 @@ void loop() {
     }
   }
 
-  // Periodic telemetry to PC server
+  // Periodic telemetry to server (or ring-buffer while offline)
   if (now - lastSendMs >= SEND_INTERVAL_MS) {
     lastSendMs = now;
-    sendPositionToServer();
+    if (wsConnected) {
+      flushOfflineBatchIfNeeded();
+      sendPositionToServer();
+    } else if (hasReliableFix() && (now - lastOfflineCaptureMs >= 3000)) {
+      lastOfflineCaptureMs = now;
+      pushOfflinePoint(
+          gps.location.lat(),
+          gps.location.lng(),
+          gps.satellites.isValid() ? (int)gps.satellites.value() : 0,
+          gps.hdop.isValid() ? gps.hdop.hdop() : 99.9,
+          gps.speed.isValid() ? gps.speed.kmph() : 0.0);
+    }
   }
 
   // Refresh LCD every 250ms

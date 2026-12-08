@@ -19,3 +19,11 @@ firmware/M5GpsTracker/config.h
 Thumbs.db
 .vscode/
 .idea/
+
+# Android app build outputs & local SDK path
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/*.iml
+android-app/.idea/

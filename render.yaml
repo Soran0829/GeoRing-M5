@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: georing-m5-server
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: GEORING_API_TOKEN
+        generateValue: true

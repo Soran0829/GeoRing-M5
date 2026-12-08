@@ -50,6 +50,21 @@
     })
     .addTo(map);
 
+  // Auth token helper (automatically used when GEORING_API_TOKEN is enabled on server)
+  const urlParams = new URLSearchParams(location.search);
+  let apiToken = urlParams.get("token") || localStorage.getItem("georing_api_token") || "";
+  if (urlParams.get("token")) {
+    localStorage.setItem("georing_api_token", apiToken);
+  }
+
+  function apiFetch(path, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (apiToken) {
+      headers.set("Authorization", `Bearer ${apiToken}`);
+    }
+    return fetch(path, { ...options, headers });
+  }
+
   // State
   let uiWs = null;
   let interactionMode = "zone"; // "zone" | "simulate"
@@ -221,7 +236,7 @@
       updatePreviewCircle();
     } else {
       try {
-        await fetch("/api/simulate/position", {
+        await apiFetch("/api/simulate/position", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ lat, lon: lng }),
@@ -246,7 +261,7 @@
     }
 
     try {
-      const res = await fetch("/api/zones", {
+      const res = await apiFetch("/api/zones", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name, lat, lon, radius_m, enabled: true }),
@@ -263,7 +278,7 @@
   // Remote buzzer test
   buzzerTestBtn.addEventListener("click", async () => {
     try {
-      const res = await fetch("/api/buzzer/test", {
+      const res = await apiFetch("/api/buzzer/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ freq: 4000, duration_ms: 400 }),
@@ -283,7 +298,7 @@
   muteToggleBtn.addEventListener("click", async () => {
     const nextMuted = !(latestDevice && latestDevice.muted);
     try {
-      await fetch("/api/buzzer/mute", {
+      await apiFetch("/api/buzzer/mute", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ muted: nextMuted }),
@@ -314,7 +329,7 @@
   clearTrackBtn.addEventListener("click", async () => {
     if (!confirm("保存されているGPS移動軌跡をすべてクリアしますか？")) return;
     try {
-      await fetch("/api/history", { method: "DELETE" });
+      await apiFetch("/api/history", { method: "DELETE" });
       trackPolyline.setLatLngs([]);
       showToast("軌跡をクリアしました");
     } catch (_) {
@@ -400,7 +415,7 @@
       btn.addEventListener("click", async () => {
         const z = zones.find((item) => item.id === Number(btn.dataset.id));
         if (!z) return;
-        await fetch(`/api/zones/${z.id}`, {
+        await apiFetch(`/api/zones/${z.id}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ enabled: !z.enabled }),
@@ -411,7 +426,7 @@
     zoneListEl.querySelectorAll(".js-delete-zone").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const id = Number(btn.dataset.id);
-        await fetch(`/api/zones/${id}`, { method: "DELETE" });
+        await apiFetch(`/api/zones/${id}`, { method: "DELETE" });
         showToast("エリアを削除しました");
       });
     });
@@ -507,7 +522,8 @@
 
   function connectUiWebSocket() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${proto}//${location.host}/ws/ui`;
+    const tokenQuery = apiToken ? `?token=${encodeURIComponent(apiToken)}` : "";
+    const url = `${proto}//${location.host}/ws/ui${tokenQuery}`;
     uiWs = new WebSocket(url);
 
     uiWs.onopen = () => {
@@ -534,13 +550,27 @@
           renderDevice(msg.device, Boolean(msg.point));
         } else if (msg.type === "device") {
           renderDevice(msg.device, false);
+        } else if (msg.type === "zone_alert") {
+          const verb = msg.event === "enter" ? "侵入" : "退出";
+          showToast(`[アラート] ${msg.zone_name} へ${verb}しました`);
         } else if (msg.type === "history_cleared") {
           trackPolyline.setLatLngs([]);
         }
       } catch (_) {}
     };
 
-    uiWs.onclose = () => {
+    uiWs.onclose = (ev) => {
+      if (ev.code === 4401) {
+        wsUiBadge.textContent = "トークン認証が必要";
+        wsUiBadge.className = "pill pill-muted";
+        const entered = prompt("サーバーの API トークンを入力してください:");
+        if (entered !== null && entered.trim()) {
+          apiToken = entered.trim();
+          localStorage.setItem("georing_api_token", apiToken);
+          connectUiWebSocket();
+        }
+        return;
+      }
       wsUiBadge.textContent = "再接続中...";
       wsUiBadge.className = "pill pill-muted";
       setTimeout(connectUiWebSocket, 2000);

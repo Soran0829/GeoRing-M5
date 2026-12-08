@@ -10,10 +10,14 @@
 static const char* WIFI_SSID = "YOUR_HOTSPOT_SSID";
 static const char* WIFI_PASS = "YOUR_HOTSPOT_PASSWORD";
 
-// 2. PCサーバー接続先（Windowsモバイルホットスポットの標準IPは 192.168.137.1）
+// 2. PC / クラウドサーバー接続先
+//    ・ローカルホットスポット時: SERVER_HOST = "192.168.137.1", SERVER_PORT = 8000, SERVER_USE_TLS = false
+//    ・遠隔公開(Cloudflare Tunnel / Render等): SERVER_HOST = "xxxx.trycloudflare.com", SERVER_PORT = 443, SERVER_USE_TLS = true
 static const char* SERVER_HOST = "192.168.137.1";
 static const uint16_t SERVER_PORT = 8000;
 static const char* SERVER_WS_PATH = "/ws/m5";
+static const bool SERVER_USE_TLS = false;
+static const char* SERVER_API_TOKEN = ""; // 遠隔公開時はサーバーの GEORING_API_TOKEN を設定
 
 // デバイス識別名
 static const char* DEVICE_ID = "m5-plus2";

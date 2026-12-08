@@ -127,8 +127,21 @@ GeoRing-M5/
 
 ---
 
-## 今後の拡張予定（スマホアプリ連携ロードマップ）
-現在の JSON プロトコル（`pos` / `zones` / `buzzer_test` / `mute`）をそのまま活かし、以下の段階的なスマホ連携を想定しています：
-1. **Phase 1（PWA化）**：既存 Web UI をモバイル最適化＋PWA化し、スマホブラウザからそのまま操作
-2. **Phase 2（BLE直結・PCレス化）**：M5StickC Plus2 とスマホアプリを Bluetooth Low Energy (BLE GATT) で直接ペアリングし、PC・ホットスポット不要＆低消費電力で屋外運用
-3. **Phase 3（クラウド中継・遠隔見守り）**：認証（Bearer Token）・TLS（`wss://`）・プッシュ通知（FCM）・複数デバイス管理を追加し、離れた場所からスマホでリアルタイム監視
+## 遠隔監視モード ＆ Androidスマホアプリ（案3・完全無料）
+
+PC と離れた場所から M5StickC Plus2 を監視・操作するための機能をすべて **0円・クレカ登録不要** で組み込んでいます。
+
+### 構成要素
+- **サーバー認証＆通知イベント**（`server/app.py`）：環境変数 `GEORING_API_TOKEN` による Bearer/Query トークン認証、複数デバイス管理、侵入/退出イベント（`zone_alert`）、オフライン一括同期（`pos_batch`）
+- **無料HTTPS公開ランチャー**（`start_public_tunnel.bat` / `server/launch_public.py`）：`cloudflared`（Cloudflare Quick Tunnel・アカウント不要・無料）と連携し、トークン自動生成＋`https://` / `wss://` URL を即時発行
+- **無料クラウド用設定**（`Dockerfile` / `render.yaml`）：Render Free 等へデプロイ可能
+- **M5StickC Plus2 ファームウェア**：`SERVER_USE_TLS = true`（`wss://`）＋ `SERVER_API_TOKEN`＋通信断時のオフライン座標リングバッファ（最大60点）に対応
+- **Androidスマホアプリ**（`android-app/`）：Kotlin + Jetpack Compose + **完全無料地図 `osmdroid`（OSM / 地理院地図）** + OkHttp WebSocket + バックグラウンド監視＆侵入アラート通知（Foreground Service、Firebase不要）
+
+### 遠隔モードの起動手順（Cloudflare Quick Tunnel・0円）
+1. （初回のみ）PowerShell で無料の `cloudflared` を導入：
+   ```powershell
+   winget install Cloudflare.cloudflared
+   ```
+2. `start_public_tunnel.bat` をダブルクリックすると、APIトークンと `https://xxxx.trycloudflare.com` URL、さらに M5 の `config.h` へ貼る設定値が自動表示されます。
+3. Android アプリ右上の設定アイコンから **サーバーURL** と **APIトークン** を入力して保存し、通知アイコンを ON にすれば、離れた場所から地図監視・円形エリア編集・遠隔ブザー・侵入通知が使えます。
