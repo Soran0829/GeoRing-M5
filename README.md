@@ -1,66 +1,134 @@
-# M5StickC Plus2 屋外GPS リアルタイム管理＆円形ジオフェンスシステム
+# GeoRing-M5
 
-Windows PCをローカルサーバーにし、**M5StickC Plus2 + GPSユニット** と Wi-Fi（WebSocket）でリアルタイム通信するシステムです。
-PC上の地図で設定した「円形範囲」に入ると、M5StickC Plus2の内蔵ブザーが鳴動します。
+**M5StickC Plus2 + GPSユニット** と **Windows PCローカルサーバー** を Wi-Fi（WebSocket）でリアルタイム連携させ、地図上に設定した**円形エリア（ジオフェンス）**へ侵入した際に内蔵ブザーで警告する屋外GPS位置管理システムです。
+
+---
+
+## 主な機能
+- **リアルタイム位置管理**：PCブラウザの地図（OSM / 国土地理院標準地図・航空写真 / Esri航空写真）上に現在位置と移動軌跡をリアルタイム表示
+- **円形ジオフェンス設定**：地図クリック＋半径スライダー（5m〜500m）でエリアを作成し、WebSocketで M5StickC Plus2 へ即時同期
+- **ハイブリッド判定＆高音圧ブザー**：PC側だけでなく M5 本体でも Haversine 距離計算＋3mヒステリシス判定を実行し、通信が一時切断されても 4000Hz/3400Hz（音量最大）で確実に鳴動（設定は内蔵NVSフラッシュへ自動保存）
+- **GPS UART 自動検出**：Grove接続（G33/G32, 115200bps / 9600bps 等）の配線・ボーレートを自動スキャンしてロック
+- **履歴ログ＆テスト機能**：SQLite への自動記録、UTF-8 BOM 付き CSV ダウンロード、実機なしで試せる仮想GPS移動シミュレーター付き
+
+---
+
+## 動作確認済み環境
+- **マイコン**：M5StickC Plus2（ESP32-PICO-V3-02）
+- **GPS**：M5Stack Unit GPS v1.1（AT6668 / Grove接続 G33・G32 / 115200bps）※ AT6558 (9600bps) にも自動対応
+- **サーバーPC**：Windows 10 / 11 + Python 3.10+
+- **書き込み環境**：Arduino IDE 2.x
 
 ---
 
 ## フォルダ構成
-- `start_server.bat` : ダブルクリックでPCサーバーを起動し、管理画面をブラウザで開きます
-- `setup_firewall.bat` : Windowsファイアウォールの TCP 8000 番ポートを許可します（初回のみ管理者実行）
-- `server/` : Python (FastAPI) サーバー・Leaflet地図管理画面・仮想M5シミュレーター
-- `firmware/M5GpsTracker/` : Arduino IDE で M5StickC Plus2 へ書き込むスケッチ一式
+```text
+GeoRing-M5/
+├── start_server.bat              # ダブルクリックでPCサーバー起動＆管理画面を開く
+├── setup_firewall.bat            # Windowsファイアウォール TCP 8000 許可（初回のみ管理者実行）
+├── server/                       # FastAPI + WebSocket サーバー ＆ Leaflet 地図UI
+│   ├── app.py                    # REST API / WebSocket (/ws/m5, /ws/ui)
+│   ├── geofence.py               # Haversine距離計算・ヒステリシス判定・SQLite保存
+│   ├── launch.py                 # 起動ランチャー（起動待機後にブラウザを自動オープン）
+│   ├── simulate_m5.py            # 実機なしテスト用の仮想M5クライアント
+│   └── static/                   # 管理画面 (index.html / style.css / app.js)
+└── firmware/
+    └── M5GpsTracker/
+        ├── M5GpsTracker.ino      # M5StickC Plus2 本体スケッチ
+        └── config.example.h      # Wi-Fi / サーバー設定テンプレート（コピーして config.h を作成）
+```
 
 ---
 
-## 今日（実機なし）でできる動作確認
-1. `start_server.bat` をダブルクリックして管理画面（`http://localhost:8000`）を開く
-2. 地図をクリックして「円形範囲」を1つ登録する
-3. 左パネルの **「仮想GPS移動テスト」** を押し、地図の円の内側／外側をクリックすると、リアルタイム移動・距離計算・赤色アラートを確認できます
-4. さらに実機と同じ WebSocket 経路を試す場合は、別ターミナルで以下を実行：
-   ```powershell
-   cd server
-   .\.venv\Scripts\python.exe simulate_m5.py
-   ```
+## How to Use（使い方）
 
----
+### 1. 初回セットアップ
 
-## 明日の実機セットアップ手順（パターンA：Windowsモバイルホットスポット）
-
-### 1. Windows PC 側の準備
+#### Step 1: Windows PC 側の準備
 1. **ファイアウォール許可（初回のみ）**
-   - `setup_firewall.bat` を **右クリック →「管理者として実行」**
-2. **Windows モバイルホットスポットをONにする**
-   - Windows設定 →「ネットワークとインターネット」→「モバイル ホットスポット」
-   - **ネットワーク帯域を必ず `2.4 GHz` に設定**（M5StickC Plus2 は 5GHz 非対応）
-   - ネットワーク名（SSID）とパスワードをメモしておく
-3. **`start_server.bat` をダブルクリック**
-   - ブラウザ管理画面の「PCサーバー接続先」に `192.168.137.1:8000 (ホットスポット)` が表示されます。
+   - `setup_firewall.bat` を **右クリック →「管理者として実行」** し、TCP 8000 番ポートを許可します。
+2. **Windows モバイルホットスポットを ON にする**
+   - Windows設定 →「ネットワークとインターネット」→「モバイル ホットスポット」を ON にします。
+   - **ネットワーク帯域を必ず `2.4 GHz` に設定**してください（ESP32 / M5StickC Plus2 は 5GHz 非対応）。
+   - 途中で切れないよう、**「省電力（デバイス未接続時に自動オフ）」は OFF** 推奨です。
+   - 表示されている **SSID** と **パスワード** を控えておきます。
 
-### 2. Arduino IDE の準備と書き込み
-1. **ボード設定**
-   - ボードマネージャで `esp32` または `M5Stack` をインストール済みであることを確認
-   - ツール → ボード → **`M5StickCPlus2`**（または `M5Stack` → `M5StickCPlus2`）を選択
-   - M5StickC Plus2 を USB-C ケーブルでPCへ接続し、ツール → ポート → 認識された `COMx` を選択
-2. **必要なライブラリ（ライブラリマネージャで4つ導入）**
+#### Step 2: M5StickC Plus2 へのファームウェア書き込み（初回のみ）
+1. Arduino IDE でボードパッケージ `M5Stack`（または `esp32`）を導入し、ボードに **`M5StickCPlus2`** を選択します。
+2. ライブラリマネージャから以下 4 つをインストールします：
    - `M5Unified`（by M5Stack）
    - `TinyGPSPlus`（by Mikal Hart）
    - `WebSockets`（by Markus Sattler）
-   - `ArduinoJson`（by Benoit Blanchon / v7）
-3. **`config.h` を用意して編集**
-   - `firmware/M5GpsTracker/config.example.h` を同フォルダへ `config.h` としてコピー（既存ならそのまま編集）
-   - `firmware/M5GpsTracker/M5GpsTracker.ino` を Arduino IDE で開き、`config.h` タブで以下の3行を書き換える：
-     ```cpp
-     static const char* WIFI_SSID = "ホットスポットのSSID";
-     static const char* WIFI_PASS = "ホットスポットのパスワード";
-     static const char* SERVER_HOST = "192.168.137.1";
-     ```
-4. **書き込みボタン（→）をクリックしてアップロード**
+   - `ArduinoJson`（v7 / by Benoit Blanchon）
+3. `firmware/M5GpsTracker/config.example.h` を同フォルダに **`config.h`** としてコピーし、Wi-Fi 情報を編集します：
+   ```cpp
+   static const char* WIFI_SSID = "ホットスポットのSSID";
+   static const char* WIFI_PASS = "ホットスポットのパスワード";
+   static const char* SERVER_HOST = "192.168.137.1"; // Windowsモバイルホットスポットの標準IP
+   ```
+   > `config.h` は `.gitignore` 対象のため、Git に誤って公開されません。
+4. M5StickC Plus2 を USB-C で PC に接続し、ポート（`COMx`）を選んで書き込みます。
 
-### 3. GPSケーブル＆屋外テストのポイント
-- **GPSピン自動検出機能**：起動すると、Groveポート（`G33/G32`, `G32/G33`, `9600/115200bps`）および上部ヘッダ候補を5秒ごとに自動スキャンし、NMEAデータを受信できた設定に自動ロックします。
-- 画面の `NMEA Chars:` が増えていれば、GPSとの配線・ボーレートは正常です！（室内では衛星を掴めず `GPS:WAIT` のままになりますが、窓際や屋外へ出ると数分以内に `GPS:FIX` になります）
-- **M5StickC Plus2 本体のボタン操作**：
-  - **正面の大きなM5ボタン (BtnA)**：ブザー ミュート ON/OFF
-  - **側面ボタン (BtnB) 短押し**：ブザー鳴動テスト
-  - **側面ボタン (BtnB) 長押し 1.5秒**：Wi-Fi / サーバー再接続
+---
+
+### 2. 日常の使い方（2回目以降）
+1. Windows の **モバイルホットスポット（2.4GHz）を ON** にします。
+2. **`start_server.bat`** をダブルクリックします（初回は Python 仮想環境と依存ライブラリを自動導入し、起動完了後にブラウザで `http://127.0.0.1:8000` が自動で開きます）。
+3. M5StickC Plus2 の電源を入れます（USB-C を外したバッテリー駆動時は、電源ボタン約2秒長押しで起動／約6秒長押しで終了）。
+4. 管理画面の右上が **「M5 オンライン」** になったら準備完了です！
+
+---
+
+### 3. 管理画面での操作
+- **円形エリアの登録**：
+  1. 「地図クリックで円を配置」が選択された状態で、地図上の中心にしたい場所をクリック
+  2. エリア名と半径スライダー（5m〜500m）を調整
+  3. **「＋ この円形範囲を登録してM5へ同期」** を押すと、即座に M5 へ送信されます（確認音が鳴ります）
+- **地図レイヤー切替**：地図右上のレイヤーアイコンから「標準地図 (OSM)」「地理院地図 (標準)」「地理院 航空写真 (日本)」「Esri 航空写真」を切り替えられます。
+- **遠隔テスト**：左パネルの「ブザーテスト鳴動」「M5ミュート」で無線疎通を確認できます。
+- **ログ保存**：**「GPS履歴をCSVダウンロード」** から Excel で開ける UTF-8 BOM 形式の CSV を取得できます。
+
+---
+
+### 4. M5StickC Plus2 本体の画面表示とボタン操作
+- **画面上部ステータスバー**：
+  - 緑：`WS:OK MONITOR`（PCサーバー接続中・範囲外）
+  - 赤：`!! IN ZONE !!`（円形エリア内に侵入中・ブザー鳴動）
+  - 紺：`WiFi:CONNECTING` / `WS:WAIT`（接続待ち）
+- **物理ボタン**：
+  - **正面の大きな M5 ボタン（BtnA）**：ブザー ミュート ON / OFF
+  - **側面ボタン（BtnB）短押し**：ブザー鳴動テスト（4000Hz）
+  - **側面ボタン（BtnB）長押し（1.5秒）**：Wi-Fi / WebSocket 強制再接続
+
+---
+
+### 5. 実機なしでの動作確認（シミュレーター）
+- **ブラウザ内テスト**：管理画面で「仮想GPS移動テスト」モードに切り替え、地図をクリックすると仮想 M5 が移動し、円の内外判定や赤色アラートを確認できます。
+- **WebSocket シミュレーター**：サーバー起動中に別ターミナルで以下を実行すると、実機と同じ `/ws/m5` 経路で自動周回テストができます：
+  ```powershell
+  cd server
+  .\.venv\Scripts\python.exe simulate_m5.py
+  ```
+
+---
+
+### 6. トラブルシューティング
+- **「M5 未接続」のまま変わらない**：
+  - モバイルホットスポットが **2.4GHz** で ON になっているか確認してください。
+  - `setup_firewall.bat` を管理者として実行済みか確認してください。
+  - 管理画面「PCサーバー接続先」の IP と `config.h` の `SERVER_HOST` が一致しているか確認してください。
+- **GPS が `GPS:WAIT` のまま測位しない**：
+  - 画面の `UART: G33/32 115k OK` や `NMEA Chars:` が増えていれば配線は正常です。室内では衛星信号が届きにくいため、**窓際または空が開けた屋外**へ出して 1〜2 分ほど待ってください。
+
+---
+
+### セキュリティ上の注意
+本サーバーはローカル／モバイルホットスポットでの個人利用を前提としており、認証なし・HTTP/WS で `0.0.0.0:8000` を待ち受けます。公共 Wi-Fi など不特定多数が利用するネットワーク上では起動しないでください。
+
+---
+
+## 今後の拡張予定（スマホアプリ連携ロードマップ）
+現在の JSON プロトコル（`pos` / `zones` / `buzzer_test` / `mute`）をそのまま活かし、以下の段階的なスマホ連携を想定しています：
+1. **Phase 1（PWA化）**：既存 Web UI をモバイル最適化＋PWA化し、スマホブラウザからそのまま操作
+2. **Phase 2（BLE直結・PCレス化）**：M5StickC Plus2 とスマホアプリを Bluetooth Low Energy (BLE GATT) で直接ペアリングし、PC・ホットスポット不要＆低消費電力で屋外運用
+3. **Phase 3（クラウド中継・遠隔見守り）**：認証（Bearer Token）・TLS（`wss://`）・プッシュ通知（FCM）・複数デバイス管理を追加し、離れた場所からスマホでリアルタイム監視
