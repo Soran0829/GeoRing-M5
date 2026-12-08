@@ -1,5 +1,6 @@
 # Python virtual environment & caches
 server/.venv/
+server/bin/
 **/__pycache__/
 *.py[cod]
 .pytest_cache/

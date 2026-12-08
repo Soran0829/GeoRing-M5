@@ -30,8 +30,15 @@ def load_or_create_token() -> str:
     return token
 
 
+def find_cloudflared() -> str | None:
+    local_bin = BASE_DIR / "bin" / "cloudflared.exe"
+    if local_bin.exists():
+        return str(local_bin)
+    return shutil.which("cloudflared")
+
+
 def run_cloudflare_tunnel(port: int, token: str) -> None:
-    cf = shutil.which("cloudflared")
+    cf = find_cloudflared()
     if not cf:
         print()
         print("[INFO] cloudflared が見つかりません（無料・アカウント不要で導入可能）:")
