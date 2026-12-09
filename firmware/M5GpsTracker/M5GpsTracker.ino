@@ -1,5 +1,7 @@
 #include <M5Unified.h>
 #include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
 #include <WebSocketsClient.h>
 #include <TinyGPSPlus.h>
 #include <ArduinoJson.h>
@@ -10,6 +12,16 @@
 // ============================================================
 // Data Structures
 // ============================================================
+struct RuntimeConfig {
+  String wifiSsid;
+  String wifiPass;
+  String serverHost;
+  uint16_t serverPort;
+  bool useTls;
+  String apiToken;
+  String deviceId;
+};
+
 struct CircleZone {
   int id;
   String name;
@@ -17,6 +29,8 @@ struct CircleZone {
   double lon;
   double radiusM;
   bool enabled;
+  bool exitMode; // false="enter", true="exit" (wander/leave alert)
+  bool triggered;
 };
 
 struct UartProfile {
@@ -24,6 +38,15 @@ struct UartProfile {
   int txPin;
   uint32_t baud;
   const char* label;
+};
+
+struct BufferedPoint {
+  double lat;
+  double lon;
+  uint8_t sats;
+  float hdop;
+  float speedKmh;
+  uint32_t capturedMs;
 };
 
 static const UartProfile UART_PROFILES[] = {
@@ -36,18 +59,10 @@ static const UartProfile UART_PROFILES[] = {
 };
 static const size_t UART_PROFILE_COUNT = sizeof(UART_PROFILES) / sizeof(UART_PROFILES[0]);
 
-struct BufferedPoint {
-  double lat;
-  double lon;
-  uint8_t sats;
-  float hdop;
-  float speedKmh;
-  uint32_t capturedMs;
-};
-
 static const int MAX_ZONES = 16;
 static const int MAX_OFFLINE_BUFFER = 60;
 static const double EARTH_RADIUS_M = 6371000.0;
+static const uint8_t DISPLAY_BRIGHTNESS_ON = 180;
 
 // ============================================================
 // Globals
@@ -57,6 +72,11 @@ TinyGPSPlus gps;
 WebSocketsClient webSocket;
 Preferences prefs;
 M5Canvas canvas(&M5.Display);
+WebServer portalServer(80);
+DNSServer dnsServer;
+
+RuntimeConfig rcfg;
+bool setupPortalMode = false;
 
 CircleZone zones[MAX_ZONES];
 int zoneCount = 0;
@@ -70,9 +90,24 @@ bool pendingBatchFlush = false;
 
 bool wsConnected = false;
 bool inZone = false;
+bool triggeredExitMode = false;
 bool buzzerMuted = false;
 String nearestZoneName = "";
 double nearestDistanceM = -1.0;
+
+// IMU Fall/Impact SOS & Power-Save state
+bool imuReady = false;
+bool sosActive = false;
+float sosPeakG = 0.0f;
+bool impactPending = false;
+uint32_t impactAtMs = 0;
+uint32_t stillStartMs = 0;
+float pendingPeakG = 0.0f;
+uint32_t lastImuPollMs = 0;
+uint32_t lastMotionMs = 0;
+bool powerSaveMode = false;
+uint32_t lastActivityMs = 0;
+bool screenAsleep = false;
 
 // GPS UART auto-detection state
 size_t currentProfileIdx = 0;
@@ -82,13 +117,224 @@ uint32_t validNmeaCharsOnProfile = 0;
 bool sawDollarOnProfile = false;
 String activeUartLabel = "";
 
-// Timers
+// Timers & Button state
 uint32_t lastSendMs = 0;
 uint32_t lastUiMs = 0;
 uint32_t lastBeepMs = 0;
 uint32_t lastWifiCheckMs = 0;
+uint32_t wifiDisconnectedSinceMs = 0;
 bool beepToneToggle = false;
+bool btnALongHandled = false;
 bool btnBLongHandled = false;
+
+// ============================================================
+// Runtime Config Storage (NVS Preferences)
+// ============================================================
+void loadRuntimeConfig() {
+  prefs.begin("m5cfg", true);
+  rcfg.wifiSsid   = prefs.getString("ssid", WIFI_SSID);
+  rcfg.wifiPass   = prefs.getString("pass", WIFI_PASS);
+  rcfg.serverHost = prefs.getString("host", SERVER_HOST);
+  rcfg.serverPort = prefs.getUShort("port", SERVER_PORT);
+  rcfg.useTls     = prefs.getBool("tls", SERVER_USE_TLS);
+  rcfg.apiToken   = prefs.getString("token", SERVER_API_TOKEN);
+  rcfg.deviceId   = prefs.getString("devid", DEVICE_ID);
+  prefs.end();
+}
+
+void saveRuntimeConfig() {
+  prefs.begin("m5cfg", false);
+  prefs.putString("ssid", rcfg.wifiSsid);
+  prefs.putString("pass", rcfg.wifiPass);
+  prefs.putString("host", rcfg.serverHost);
+  prefs.putUShort("port", rcfg.serverPort);
+  prefs.putBool("tls", rcfg.useTls);
+  prefs.putString("token", rcfg.apiToken);
+  prefs.putString("devid", rcfg.deviceId);
+  prefs.end();
+}
+
+void resetRuntimeConfigToDefault() {
+  prefs.begin("m5cfg", false);
+  prefs.clear();
+  prefs.end();
+  loadRuntimeConfig();
+}
+
+// ============================================================
+// Screen Wake / Sleep Helpers
+// ============================================================
+void wakeScreen() {
+  lastActivityMs = millis();
+  if (screenAsleep) {
+    screenAsleep = false;
+    M5.Display.setBrightness(DISPLAY_BRIGHTNESS_ON);
+  }
+}
+
+void updateScreenPower() {
+  if (setupPortalMode || inZone || sosActive) {
+    wakeScreen();
+    return;
+  }
+  if (!screenAsleep && (millis() - lastActivityMs >= SCREEN_SLEEP_MS)) {
+    screenAsleep = true;
+    M5.Display.setBrightness(0);
+  }
+}
+
+// ============================================================
+// HTML Escaping & SoftAP Setup Portal (No PC Required!)
+// ============================================================
+String htmlEscape(const String& in) {
+  String out;
+  out.reserve(in.length() + 8);
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
+
+String buildSetupPortalHtml(const String& statusMsg) {
+  String html =
+    "<!DOCTYPE html><html lang='ja'><head><meta charset='UTF-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>GeoRing-M5 Setup</title>"
+    "<style>"
+    "body{font-family:sans-serif;background:#f3f4f6;color:#111827;margin:0;padding:16px;}"
+    ".card{max-width:440px;margin:0 auto;background:#fff;border-radius:14px;padding:18px;box-shadow:0 4px 16px rgba(0,0,0,.08);}"
+    "h1{font-size:18px;margin:0 0 6px;}p{font-size:12px;color:#6b7280;margin:0 0 14px;}"
+    "label{display:block;font-size:12px;font-weight:700;margin:10px 0 4px;}"
+    "input[type=text],input[type=password],input[type=number]{width:100%;box-sizing:border-box;padding:9px;border:1px solid #d1d5db;border-radius:8px;font-size:14px;}"
+    ".chk{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:13px;}"
+    ".btn{width:100%;margin-top:14px;padding:11px;border:none;border-radius:10px;background:#2563eb;color:#fff;font-size:14px;font-weight:700;cursor:pointer;}"
+    ".btn-sub{background:#e5e7eb;color:#111827;margin-top:8px;}"
+    ".ok{background:#dcfce7;color:#166534;padding:10px;border-radius:8px;margin-bottom:10px;font-size:13px;}"
+    "</style></head><body><div class='card'>"
+    "<h1>GeoRing-M5 設定ポータル</h1>"
+    "<p>PC不要でWi-Fi・遠隔サーバー設定を変更できます。保存すると自動再起動します。</p>";
+
+  if (statusMsg.length() > 0) {
+    html += "<div class='ok'>" + htmlEscape(statusMsg) + "</div>";
+  }
+
+  html +=
+    "<form method='POST' action='/save'>"
+    "<label>Wi-Fi SSID (2.4GHz)</label>"
+    "<input type='text' name='ssid' value='" + htmlEscape(rcfg.wifiSsid) + "' required>"
+    "<label>Wi-Fi パスワード</label>"
+    "<input type='password' name='pass' value='" + htmlEscape(rcfg.wifiPass) + "'>"
+    "<label>サーバーホスト (IP または xxxx.trycloudflare.com)</label>"
+    "<input type='text' name='host' value='" + htmlEscape(rcfg.serverHost) + "' required>"
+    "<label>サーバーポート (ローカル=8000 / 公開TLS=443)</label>"
+    "<input type='number' name='port' value='" + String(rcfg.serverPort) + "' required>"
+    "<label class='chk'><input type='checkbox' name='tls' value='1'" + String(rcfg.useTls ? " checked" : "") + "> TLS (wss://) を有効にする（Cloudflare/Render等）</label>"
+    "<label>APIトークン（ローカル時は空欄でOK）</label>"
+    "<input type='text' name='token' value='" + htmlEscape(rcfg.apiToken) + "'>"
+    "<label>デバイスID</label>"
+    "<input type='text' name='devid' value='" + htmlEscape(rcfg.deviceId) + "' required>"
+    "<button class='btn' type='submit'>保存して再起動</button>"
+    "</form>"
+    "<form method='POST' action='/reset'>"
+    "<button class='btn btn-sub' type='submit'>初期設定 (config.h) に戻す</button>"
+    "</form>"
+    "</div></body></html>";
+  return html;
+}
+
+void renderSetupPortalScreen() {
+  canvas.fillSprite(BLACK);
+  canvas.fillRect(0, 0, 240, 28, TFT_BLUE);
+  canvas.setTextColor(WHITE, TFT_BLUE);
+  canvas.setTextSize(1);
+  canvas.setCursor(8, 9);
+  canvas.print("SETUP PORTAL (Wi-Fi AP)");
+
+  canvas.setTextColor(WHITE, BLACK);
+  canvas.setCursor(8, 38);
+  canvas.print("1. Connect phone to Wi-Fi:");
+  canvas.setTextColor(CYAN, BLACK);
+  canvas.setTextSize(2);
+  canvas.setCursor(8, 52);
+  canvas.print(SETUP_AP_SSID);
+
+  canvas.setTextSize(1);
+  canvas.setTextColor(WHITE, BLACK);
+  canvas.setCursor(8, 78);
+  canvas.print("2. Open in browser:");
+  canvas.setTextColor(YELLOW, BLACK);
+  canvas.setCursor(8, 92);
+  canvas.print("http://192.168.4.1");
+
+  canvas.drawFastHLine(0, 114, 240, DARKGREY);
+  canvas.setTextColor(LIGHTGREY, BLACK);
+  canvas.setCursor(8, 120);
+  canvas.print("[B] Exit & Reboot");
+  canvas.pushSprite(0, 0);
+}
+
+void enterSetupPortal() {
+  if (setupPortalMode) return;
+  setupPortalMode = true;
+  wakeScreen();
+  webSocket.disconnect();
+  WiFi.disconnect(true);
+  delay(100);
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(SETUP_AP_SSID);
+  IPAddress apIp = WiFi.softAPIP();
+  dnsServer.start(53, "*", apIp);
+
+  portalServer.on("/", HTTP_GET, []() {
+    portalServer.send(200, "text/html; charset=utf-8", buildSetupPortalHtml(""));
+  });
+
+  portalServer.on("/save", HTTP_POST, []() {
+    if (portalServer.hasArg("ssid"))  rcfg.wifiSsid = portalServer.arg("ssid");
+    if (portalServer.hasArg("pass"))  rcfg.wifiPass = portalServer.arg("pass");
+    if (portalServer.hasArg("host"))  rcfg.serverHost = portalServer.arg("host");
+    if (portalServer.hasArg("port"))  rcfg.serverPort = (uint16_t)portalServer.arg("port").toInt();
+    rcfg.useTls = portalServer.hasArg("tls");
+    rcfg.apiToken = portalServer.hasArg("token") ? portalServer.arg("token") : "";
+    if (portalServer.hasArg("devid") && portalServer.arg("devid").length() > 0) {
+      rcfg.deviceId = portalServer.arg("devid");
+    }
+    rcfg.wifiSsid.trim();
+    rcfg.serverHost.trim();
+    rcfg.apiToken.trim();
+    rcfg.deviceId.trim();
+    saveRuntimeConfig();
+
+    portalServer.send(200, "text/html; charset=utf-8",
+                      buildSetupPortalHtml("設定を保存しました！3秒後に再起動します..."));
+    delay(1200);
+    ESP.restart();
+  });
+
+  portalServer.on("/reset", HTTP_POST, []() {
+    resetRuntimeConfigToDefault();
+    portalServer.send(200, "text/html; charset=utf-8",
+                      buildSetupPortalHtml("初期設定へ戻しました。再起動します..."));
+    delay(1000);
+    ESP.restart();
+  });
+
+  portalServer.onNotFound([]() {
+    portalServer.sendHeader("Location", "http://192.168.4.1/", true);
+    portalServer.send(302, "text/plain", "");
+  });
+
+  portalServer.begin();
+  M5.Speaker.tone(2800, 120);
+  renderSetupPortalScreen();
+  Serial.printf("[PORTAL] AP '%s' started at http://%s\n", SETUP_AP_SSID, apIp.toString().c_str());
+}
 
 // ============================================================
 // Math: Haversine Distance (meters)
@@ -107,7 +353,7 @@ double haversineMeters(double lat1, double lon1, double lat2, double lon2) {
 }
 
 // ============================================================
-// Zone Storage (NVS Preferences) & Evaluation
+// Zone Storage (NVS Preferences) & Enter/Exit Evaluation
 // ============================================================
 bool applyZonesFromJson(const String& jsonStr, bool saveToNvs) {
   JsonDocument doc;
@@ -135,6 +381,9 @@ bool applyZonesFromJson(const String& jsonStr, bool saveToNvs) {
     zones[zoneCount].lon = z["lon"] | 0.0;
     zones[zoneCount].radiusM = z["radius_m"] | 20.0;
     zones[zoneCount].enabled = z["enabled"] | true;
+    const char* modeStr = z["mode"] | "enter";
+    zones[zoneCount].exitMode = (strcmp(modeStr, "exit") == 0);
+    zones[zoneCount].triggered = false;
     zoneCount++;
   }
 
@@ -160,34 +409,67 @@ void loadCachedZones() {
 void evaluateGeofence(double lat, double lon) {
   bool anyEnabled = false;
   bool matchedAny = false;
+  bool matchedExit = false;
+  double bestTriggerDist = 1e18;
+  String bestTriggerName = "";
+
   double bestMargin = 1e18;
   double bestDist = -1.0;
   String bestName = "";
 
   for (int i = 0; i < zoneCount; i++) {
-    if (!zones[i].enabled) continue;
+    if (!zones[i].enabled) {
+      zones[i].triggered = false;
+      continue;
+    }
     anyEnabled = true;
 
     double dist = haversineMeters(lat, lon, zones[i].lat, zones[i].lon);
-    double margin = dist - zones[i].radiusM;
+    bool wasTriggered = zones[i].triggered;
+    bool nowTriggered = false;
+    double margin = 0.0;
+
+    if (zones[i].exitMode) {
+      double clearThreshold = max(0.0, zones[i].radiusM - hysteresisM);
+      nowTriggered = dist > (wasTriggered ? clearThreshold : zones[i].radiusM);
+      margin = fabs(dist - zones[i].radiusM);
+    } else {
+      double threshold = zones[i].radiusM + (wasTriggered ? hysteresisM : 0.0);
+      nowTriggered = dist <= threshold;
+      margin = dist - zones[i].radiusM;
+    }
+
+    zones[i].triggered = nowTriggered;
+
+    if (nowTriggered) {
+      matchedAny = true;
+      if (dist < bestTriggerDist) {
+        bestTriggerDist = dist;
+        bestTriggerName = zones[i].name;
+        matchedExit = zones[i].exitMode;
+      }
+    }
+
     if (margin < bestMargin) {
       bestMargin = margin;
       bestDist = dist;
       bestName = zones[i].name;
     }
-
-    double threshold = zones[i].radiusM + (inZone ? hysteresisM : 0.0);
-    if (dist <= threshold) {
-      matchedAny = true;
-    }
   }
 
   if (!anyEnabled) {
     inZone = false;
+    triggeredExitMode = false;
     nearestDistanceM = -1.0;
     nearestZoneName = "";
+  } else if (matchedAny) {
+    inZone = true;
+    triggeredExitMode = matchedExit;
+    nearestDistanceM = bestTriggerDist;
+    nearestZoneName = bestTriggerName;
   } else {
-    inZone = matchedAny;
+    inZone = false;
+    triggeredExitMode = false;
     nearestDistanceM = bestDist;
     nearestZoneName = bestName;
   }
@@ -251,7 +533,90 @@ bool hasReliableFix() {
 }
 
 // ============================================================
-// WebSocket Events & Telemetry
+// Built-in 6-Axis IMU: Fall/Impact SOS & Motion Power-Save
+// ============================================================
+void sendSosToServer(bool active, const char* reason) {
+  if (!wsConnected) return;
+  JsonDocument doc;
+  doc["type"] = "sos";
+  doc["device_id"] = rcfg.deviceId;
+  doc["active"] = active;
+  doc["reason"] = reason;
+  doc["peak_g"] = sosPeakG;
+  if (hasReliableFix()) {
+    doc["lat"] = gps.location.lat();
+    doc["lon"] = gps.location.lng();
+  }
+  String out;
+  serializeJson(doc, out);
+  webSocket.sendTXT(out);
+}
+
+void pollImu() {
+  if (!imuReady) return;
+  uint32_t now = millis();
+  if (now - lastImuPollMs < 50) return; // 20 Hz
+  lastImuPollMs = now;
+
+  float ax = 0.0f, ay = 0.0f, az = 0.0f;
+  M5.Imu.getAccelData(&ax, &ay, &az);
+  float mag = sqrtf(ax * ax + ay * ay + az * az);
+  float devFrom1G = fabsf(mag - 1.0f);
+
+  // Motion tracking for intelligent power-save
+  if (devFrom1G > 0.14f) {
+    lastMotionMs = now;
+    powerSaveMode = false;
+  } else if (!inZone && !sosActive && (now - lastMotionMs >= 15000)) {
+    powerSaveMode = true;
+  }
+
+  // Two-stage Fall / Strong Impact SOS detection
+  if (!ENABLE_FALL_SOS || sosActive) return;
+
+  if (mag >= FALL_IMPACT_G) {
+    if (!impactPending || mag > pendingPeakG) {
+      pendingPeakG = mag;
+    }
+    impactPending = true;
+    impactAtMs = now;
+    stillStartMs = 0;
+    Serial.printf("[IMU] Impact spike detected: %.2f G\n", mag);
+    return;
+  }
+
+  if (impactPending) {
+    uint32_t sinceImpact = now - impactAtMs;
+    if (sinceImpact > 6000) {
+      // Recovered / moved normally -> cancel pending impact
+      impactPending = false;
+      stillStartMs = 0;
+      return;
+    }
+
+    if (sinceImpact >= 1200) {
+      if (devFrom1G < 0.28f) {
+        if (stillStartMs == 0) {
+          stillStartMs = now;
+        } else if (now - stillStartMs >= 2000) {
+          // Confirmed: strong impact followed by 2 seconds of stillness!
+          impactPending = false;
+          sosActive = true;
+          sosPeakG = pendingPeakG;
+          wakeScreen();
+          Serial.printf("[SOS] FALL CONFIRMED! peak=%.2f G\n", sosPeakG);
+          sendSosToServer(true, "fall");
+        }
+      } else {
+        // Still moving significantly after impact
+        stillStartMs = 0;
+      }
+    }
+  }
+}
+
+// ============================================================
+// WebSocket Events, Offline Buffer & Telemetry
 // ============================================================
 void handleServerMessage(const String& payload) {
   JsonDocument doc;
@@ -278,6 +643,11 @@ void handleServerMessage(const String& payload) {
     if (buzzerMuted) {
       M5.Speaker.stop();
     }
+  } else if (strcmp(type, "sos_clear") == 0) {
+    sosActive = false;
+    impactPending = false;
+    M5.Speaker.stop();
+    wakeScreen();
   }
 }
 
@@ -304,7 +674,7 @@ void flushOfflineBatchIfNeeded() {
 
   JsonDocument doc;
   doc["type"] = "pos_batch";
-  doc["device_id"] = DEVICE_ID;
+  doc["device_id"] = rcfg.deviceId;
   JsonArray pts = doc["points"].to<JsonArray>();
 
   uint32_t nowMs = millis();
@@ -333,19 +703,19 @@ void flushOfflineBatchIfNeeded() {
 }
 
 String buildWebSocketPath() {
-  String path = String(SERVER_WS_PATH) + "?device_id=" + String(DEVICE_ID);
-  if (strlen(SERVER_API_TOKEN) > 0) {
-    path += "&token=" + String(SERVER_API_TOKEN);
+  String path = String(SERVER_WS_PATH) + "?device_id=" + rcfg.deviceId;
+  if (rcfg.apiToken.length() > 0) {
+    path += "&token=" + rcfg.apiToken;
   }
   return path;
 }
 
 void connectWebSocket() {
   String path = buildWebSocketPath();
-  if (SERVER_USE_TLS) {
-    webSocket.beginSSL(SERVER_HOST, SERVER_PORT, path.c_str());
+  if (rcfg.useTls) {
+    webSocket.beginSSL(rcfg.serverHost.c_str(), rcfg.serverPort, path.c_str());
   } else {
-    webSocket.begin(SERVER_HOST, SERVER_PORT, path.c_str());
+    webSocket.begin(rcfg.serverHost.c_str(), rcfg.serverPort, path.c_str());
   }
 }
 
@@ -357,6 +727,9 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
       webSocket.sendTXT("{\"type\":\"request_zones\"}");
       if (offlineCount > 0) {
         pendingBatchFlush = true;
+      }
+      if (sosActive) {
+        sendSosToServer(true, "fall");
       }
       break;
     case WStype_DISCONNECTED:
@@ -378,7 +751,7 @@ void sendPositionToServer() {
 
   JsonDocument doc;
   doc["type"] = "pos";
-  doc["device_id"] = DEVICE_ID;
+  doc["device_id"] = rcfg.deviceId;
 
   bool fix = hasReliableFix();
   doc["fix"] = fix;
@@ -391,6 +764,8 @@ void sendPositionToServer() {
   doc["speed_kmh"] = gps.speed.isValid() ? gps.speed.kmph() : 0.0;
   doc["in_zone"] = inZone;
   doc["muted"] = buzzerMuted;
+  doc["power_save"] = powerSaveMode;
+  doc["sos_active"] = sosActive;
   doc["battery"] = M5.Power.getBatteryLevel();
   doc["uart"] = activeUartLabel;
 
@@ -403,32 +778,47 @@ void sendPositionToServer() {
 // Wi-Fi Connection Helper
 // ============================================================
 void ensureWiFiConnected() {
-  if (WiFi.status() == WL_CONNECTED) return;
-  if (millis() - lastWifiCheckMs < 6000) return;
-  lastWifiCheckMs = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiDisconnectedSinceMs = 0;
+    return;
+  }
+  uint32_t now = millis();
+  if (wifiDisconnectedSinceMs == 0) {
+    wifiDisconnectedSinceMs = now;
+  }
 
-  Serial.printf("[WiFi] Connecting to %s ...\n", WIFI_SSID);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  if (now - lastWifiCheckMs >= 6000) {
+    lastWifiCheckMs = now;
+    Serial.printf("[WiFi] Connecting to %s ...\n", rcfg.wifiSsid.c_str());
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(rcfg.wifiSsid.c_str(), rcfg.wifiPass.c_str());
+  }
 }
 
 // ============================================================
 // Display HUD (M5StickC Plus2: 240 x 135 landscape)
 // ============================================================
 void renderDisplay() {
+  if (screenAsleep) return;
   canvas.fillSprite(BLACK);
 
   // Header bar (26px)
-  uint16_t headerColor = inZone ? RED : (wsConnected ? TFT_DARKGREEN : TFT_NAVY);
+  uint16_t headerColor = (sosActive || inZone) ? RED : (wsConnected ? TFT_DARKGREEN : TFT_NAVY);
   canvas.fillRect(0, 0, 240, 26, headerColor);
   canvas.setTextColor(WHITE, headerColor);
   canvas.setTextSize(1);
   canvas.setCursor(6, 8);
 
-  if (inZone) {
-    canvas.print(buzzerMuted ? "IN ZONE! [MUTE]" : "!! IN ZONE !!");
+  if (sosActive) {
+    canvas.print("!! SOS: FALL DETECT !!");
+  } else if (inZone) {
+    if (triggeredExitMode) {
+      canvas.print(buzzerMuted ? "OUT OF ZONE [MUTE]" : "!! OUT OF ZONE !!");
+    } else {
+      canvas.print(buzzerMuted ? "IN ZONE! [MUTE]" : "!! IN ZONE !!");
+    }
   } else if (wsConnected) {
-    canvas.print("WS:OK  MONITOR");
+    canvas.print(powerSaveMode ? "WS:OK  ECO(5s)" : "WS:OK  MONITOR");
   } else if (WiFi.status() == WL_CONNECTED) {
     canvas.print("WiFi:OK  WS:WAIT");
   } else {
@@ -440,7 +830,6 @@ void renderDisplay() {
   canvas.printf("BAT:%3d%%", bat);
 
   // Body info
-  canvas.setTextColor(WHITE, BLACK);
   canvas.setCursor(6, 33);
   int sats = gps.satellites.isValid() ? (int)gps.satellites.value() : 0;
   if (hasReliableFix()) {
@@ -453,7 +842,13 @@ void renderDisplay() {
 
   canvas.setTextColor(LIGHTGREY, BLACK);
   canvas.setCursor(6, 51);
-  if (hasReliableFix()) {
+  if (sosActive) {
+    canvas.setTextColor(RED, BLACK);
+    canvas.printf("Impact Peak: %.1f G", sosPeakG);
+    canvas.setCursor(6, 67);
+    canvas.setTextColor(WHITE, BLACK);
+    canvas.print("Press [A] to Cancel SOS");
+  } else if (hasReliableFix()) {
     canvas.printf("Lat: %.6f", gps.location.lat());
     canvas.setCursor(6, 67);
     canvas.printf("Lon: %.6f", gps.location.lng());
@@ -484,7 +879,11 @@ void renderDisplay() {
   canvas.setTextColor(LIGHTGREY, BLACK);
   canvas.setTextSize(1);
   canvas.setCursor(6, 120);
-  canvas.printf("[A]%s  [B]Test/Reconn", buzzerMuted ? "Unmute" : "Mute  ");
+  if (sosActive) {
+    canvas.print("[A]Cancel SOS   [B]Beep");
+  } else {
+    canvas.printf("[A]%s/AP  [B]Test/Re", buzzerMuted ? "Unm" : "Mut");
+  }
 
   canvas.pushSprite(0, 0);
 }
@@ -498,12 +897,27 @@ void setup() {
 
   Serial.begin(115200);
   M5.Display.setRotation(3); // Landscape 240x135
+  M5.Display.setBrightness(DISPLAY_BRIGHTNESS_ON);
   M5.Speaker.setVolume(SPEAKER_VOLUME);
+
+  imuReady = M5.Imu.isEnabled();
+  Serial.printf("[IMU] ready=%d\n", imuReady ? 1 : 0);
 
   canvas.createSprite(240, 135);
   canvas.setTextWrap(false);
 
+  loadRuntimeConfig();
   loadCachedZones();
+
+  lastActivityMs = millis();
+  lastMotionMs = millis();
+
+  // Hold BtnA while booting -> immediately launch Wi-Fi Setup Portal
+  M5.update();
+  if (M5.BtnA.isPressed()) {
+    enterSetupPortal();
+    return;
+  }
 
   if (GPS_AUTO_DETECT) {
     currentProfileIdx = 0;
@@ -515,7 +929,7 @@ void setup() {
   }
 
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.begin(rcfg.wifiSsid.c_str(), rcfg.wifiPass.c_str());
 
   connectWebSocket();
   webSocket.onEvent(onWebSocketEvent);
@@ -528,33 +942,67 @@ void setup() {
 
 void loop() {
   M5.update();
+
+  // Setup Portal Mode (SoftAP + HTTP config form)
+  if (setupPortalMode) {
+    dnsServer.processNextRequest();
+    portalServer.handleClient();
+    if (M5.BtnB.wasPressed()) {
+      M5.Speaker.tone(2000, 100);
+      delay(200);
+      ESP.restart();
+    }
+    return;
+  }
+
   pollGps();
+  pollImu();
   ensureWiFiConnected();
   webSocket.loop();
 
-  // Physical buttons
-  if (M5.BtnA.wasPressed()) {
-    buzzerMuted = !buzzerMuted;
-    if (buzzerMuted) {
-      M5.Speaker.stop();
-    } else {
-      M5.Speaker.tone(1800, 80);
+  // BtnA: Long press (2.5s) -> Wi-Fi Setup Portal | Short press -> Cancel SOS or Toggle Mute
+  if (M5.BtnA.pressedFor(2500) && !btnALongHandled) {
+    btnALongHandled = true;
+    enterSetupPortal();
+    return;
+  }
+  if (M5.BtnA.wasReleased()) {
+    bool wokeOnly = screenAsleep;
+    wakeScreen();
+    if (!btnALongHandled && !wokeOnly) {
+      if (sosActive) {
+        sosActive = false;
+        impactPending = false;
+        M5.Speaker.stop();
+        sendSosToServer(false, "user_cancel");
+      } else {
+        buzzerMuted = !buzzerMuted;
+        if (buzzerMuted) {
+          M5.Speaker.stop();
+        } else {
+          M5.Speaker.tone(1800, 80);
+        }
+        sendPositionToServer();
+      }
+      renderDisplay();
     }
-    sendPositionToServer();
-    renderDisplay();
+    btnALongHandled = false;
   }
 
+  // BtnB: Long press (1.5s) -> Force Wi-Fi/WS Reconnect | Short press -> 4000Hz Buzzer Test
   if (M5.BtnB.pressedFor(1500) && !btnBLongHandled) {
     btnBLongHandled = true;
+    wakeScreen();
     M5.Speaker.tone(1200, 150);
     WiFi.disconnect();
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    WiFi.begin(rcfg.wifiSsid.c_str(), rcfg.wifiPass.c_str());
     webSocket.disconnect();
     connectWebSocket();
   }
   if (M5.BtnB.wasReleased()) {
-    if (!btnBLongHandled) {
-      // Short press: buzzer test at resonant 4000Hz
+    bool wokeOnly = screenAsleep;
+    wakeScreen();
+    if (!btnBLongHandled && !wokeOnly) {
       M5.Speaker.tone(4000, 350);
     }
     btnBLongHandled = false;
@@ -565,11 +1013,18 @@ void loop() {
     evaluateGeofence(gps.location.lat(), gps.location.lng());
   } else {
     inZone = false;
+    triggeredExitMode = false;
   }
 
-  // High-SPL buzzer alert pattern (4000Hz / 3400Hz resonant frequencies)
+  // High-SPL buzzer alert patterns (SOS siren takes priority over zone alert)
   uint32_t now = millis();
-  if (inZone && !buzzerMuted) {
+  if (sosActive) {
+    if (now - lastBeepMs >= 320) {
+      lastBeepMs = now;
+      beepToneToggle = !beepToneToggle;
+      M5.Speaker.tone(beepToneToggle ? 4200 : 3000, 220);
+    }
+  } else if (inZone && !buzzerMuted) {
     if (now - lastBeepMs >= 550) {
       lastBeepMs = now;
       beepToneToggle = !beepToneToggle;
@@ -577,8 +1032,9 @@ void loop() {
     }
   }
 
-  // Periodic telemetry to server (or ring-buffer while offline)
-  if (now - lastSendMs >= SEND_INTERVAL_MS) {
+  // Periodic telemetry to server (1s moving / 5s idle power-save / ring-buffer offline)
+  uint32_t effectiveSendInterval = powerSaveMode ? IDLE_SEND_INTERVAL_MS : SEND_INTERVAL_MS;
+  if (now - lastSendMs >= effectiveSendInterval) {
     lastSendMs = now;
     if (wsConnected) {
       flushOfflineBatchIfNeeded();
@@ -594,8 +1050,10 @@ void loop() {
     }
   }
 
-  // Refresh LCD every 250ms
-  if (now - lastUiMs >= 250) {
+  updateScreenPower();
+
+  // Refresh LCD every 250ms while awake
+  if (!screenAsleep && (now - lastUiMs >= 250)) {
     lastUiMs = now;
     renderDisplay();
   }

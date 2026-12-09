@@ -70,6 +70,8 @@
   let interactionMode = "zone"; // "zone" | "simulate"
   let zones = [];
   let latestDevice = null;
+  let detectedServerIps = [];
+  let activePublicUrl = null;
   let hasCenteredOnDevice = false;
   let lastBeepAt = 0;
 
@@ -88,8 +90,19 @@
   const m5StatusBadge = document.getElementById("m5StatusBadge");
   const wsUiBadge = document.getElementById("wsUiBadge");
   const serverIpList = document.getElementById("serverIpList");
+  const sosBanner = document.getElementById("sosBanner");
+  const sosDetail = document.getElementById("sosDetail");
+  const clearSosBtn = document.getElementById("clearSosBtn");
   const alertBanner = document.getElementById("alertBanner");
+  const alertTitle = document.getElementById("alertTitle");
   const alertDetail = document.getElementById("alertDetail");
+  const showQrBtn = document.getElementById("showQrBtn");
+  const qrModalBackdrop = document.getElementById("qrModalBackdrop");
+  const closeQrBtn = document.getElementById("closeQrBtn");
+  const qrUrlInput = document.getElementById("qrUrlInput");
+  const qrCodeBox = document.getElementById("qrCodeBox");
+  const qrPayloadPreview = document.getElementById("qrPayloadPreview");
+  const simSosBtn = document.getElementById("simSosBtn");
   const lastSeenText = document.getElementById("lastSeenText");
   const metricFix = document.getElementById("metricFix");
   const metricDist = document.getElementById("metricDist");
@@ -107,6 +120,7 @@
 
   const zoneForm = document.getElementById("zoneForm");
   const zoneNameInput = document.getElementById("zoneNameInput");
+  const zoneModeSelect = document.getElementById("zoneModeSelect");
   const zoneLatInput = document.getElementById("zoneLatInput");
   const zoneLonInput = document.getElementById("zoneLonInput");
   const zoneRadiusRange = document.getElementById("zoneRadiusRange");
@@ -251,6 +265,7 @@
   zoneForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const name = zoneNameInput.value.trim();
+    const mode = zoneModeSelect.value || "enter";
     const lat = parseFloat(zoneLatInput.value);
     const lon = parseFloat(zoneLonInput.value);
     const radius_m = parseFloat(zoneRadiusInput.value);
@@ -264,16 +279,82 @@
       const res = await apiFetch("/api/zones", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, lat, lon, radius_m, enabled: true }),
+        body: JSON.stringify({ name, lat, lon, radius_m, enabled: true, mode }),
       });
       if (!res.ok) throw new Error("Failed");
       zoneNameInput.value = "";
       clearPreviewCircle();
-      showToast(`「${name}」を登録し、M5へ同期しました`);
+      showToast(`「${name}」(${mode === "exit" ? "離脱" : "侵入"}) を登録しM5へ同期しました`);
     } catch (_) {
       showToast("エリア登録に失敗しました");
     }
   });
+
+  // Clear SOS
+  clearSosBtn.addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/sos/clear", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      showToast("SOSアラートを解除しました");
+    } catch (_) {
+      showToast("SOS解除に失敗しました");
+    }
+  });
+
+  // Simulate SOS test
+  simSosBtn.addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/simulate/sos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "fall", peak_g: 3.4 }),
+      });
+      showToast("テスト用の転倒SOSを発報しました");
+    } catch (_) {
+      showToast("SOSテスト送信に失敗しました");
+    }
+  });
+
+  // QR Code modal for one-tap Android pairing
+  function suggestQrBaseUrl() {
+    if (activePublicUrl) return activePublicUrl;
+    if (location.protocol === "https:") return location.origin;
+    if (detectedServerIps.includes("192.168.137.1")) return "http://192.168.137.1:8000";
+    if (detectedServerIps.length > 0) return `http://${detectedServerIps[0]}:8000`;
+    return location.origin;
+  }
+
+  function renderQrModalCode() {
+    const baseUrl = qrUrlInput.value.trim();
+    const payload = JSON.stringify({ url: baseUrl, token: apiToken || "" });
+    qrPayloadPreview.textContent = payload;
+    qrCodeBox.innerHTML = "";
+    if (typeof window.QRCode === "function") {
+      new window.QRCode(qrCodeBox, {
+        text: payload,
+        width: 200,
+        height: 200,
+        correctLevel: window.QRCode.CorrectLevel.M,
+      });
+    } else {
+      qrCodeBox.textContent = "QRライブラリ読み込み待機中（オフライン時は下の文字列を手動入力してください）";
+    }
+  }
+
+  showQrBtn.addEventListener("click", () => {
+    qrUrlInput.value = suggestQrBaseUrl();
+    renderQrModalCode();
+    qrModalBackdrop.classList.remove("hidden");
+  });
+
+  closeQrBtn.addEventListener("click", () => qrModalBackdrop.classList.add("hidden"));
+  qrModalBackdrop.addEventListener("click", (ev) => {
+    if (ev.target === qrModalBackdrop) qrModalBackdrop.classList.add("hidden");
+  });
+  qrUrlInput.addEventListener("input", renderQrModalCode);
 
   // Remote buzzer test
   buzzerTestBtn.addEventListener("click", async () => {
@@ -338,17 +419,20 @@
   });
 
   function renderServerIps(ips) {
+    detectedServerIps = ips || [];
     if (!ips || ips.length === 0) {
       serverIpList.innerHTML = `<span class="ip-chip">localhost:8000</span>`;
       return;
     }
-    serverIpList.innerHTML = ips
-      .map((ip) => {
-        const isHotspot = ip === "192.168.137.1";
-        const tag = isHotspot ? " (ホットスポット)" : "";
-        return `<span class="ip-chip ${isHotspot ? "hotspot" : ""}">${ip}:8000${tag}</span>`;
-      })
-      .join("");
+    const chips = ips.map((ip) => {
+      const isHotspot = ip === "192.168.137.1";
+      const tag = isHotspot ? " (ホットスポット)" : "";
+      return `<span class="ip-chip ${isHotspot ? "hotspot" : ""}">${ip}:8000${tag}</span>`;
+    });
+    if (activePublicUrl) {
+      chips.unshift(`<span class="ip-chip hotspot">${escapeHtml(activePublicUrl)} (公開HTTPS)</span>`);
+    }
+    serverIpList.innerHTML = chips.join("");
   }
 
   function renderZones() {
@@ -369,15 +453,18 @@
 
     zones.forEach((z) => {
       const isMatched = matchedSet.has(z.id);
-      const color = !z.enabled ? "#9ca3af" : isMatched ? "#dc2626" : "#2563eb";
+      const isExit = z.mode === "exit";
+      const color = !z.enabled ? "#9ca3af" : isMatched ? "#dc2626" : isExit ? "#16a34a" : "#2563eb";
+      const modeLabel = isExit ? "離脱警告" : "侵入警告";
       const circle = L.circle([z.lat, z.lon], {
         radius: z.radius_m,
         color,
         weight: isMatched ? 3 : 2,
+        dashArray: isExit ? "8 6" : null,
         fillColor: color,
         fillOpacity: !z.enabled ? 0.06 : isMatched ? 0.28 : 0.14,
       })
-        .bindTooltip(`${escapeHtml(z.name)} (半径 ${z.radius_m}m)`, { direction: "top" })
+        .bindTooltip(`[${modeLabel}] ${escapeHtml(z.name)} (半径 ${z.radius_m}m)`, { direction: "top" })
         .addTo(map);
       zoneLayers.set(z.id, circle);
     });
@@ -385,10 +472,14 @@
     zoneListEl.innerHTML = zones
       .map((z) => {
         const isMatched = matchedSet.has(z.id);
+        const isExit = z.mode === "exit";
+        const modePill = isExit
+          ? `<span class="pill pill-exit">離脱</span>`
+          : `<span class="pill">侵入</span>`;
         return `
           <div class="zone-item ${isMatched ? "matched" : ""}" data-id="${z.id}">
             <div class="zone-item-header">
-              <span class="zone-item-title">${escapeHtml(z.name)} (${Math.round(z.radius_m)}m)</span>
+              <span class="zone-item-title">${modePill} ${escapeHtml(z.name)} (${Math.round(z.radius_m)}m)</span>
               <span class="pill ${z.enabled ? "" : "pill-muted"}">${z.enabled ? "有効" : "停止中"}</span>
             </div>
             <div class="zone-item-meta">${z.lat.toFixed(6)}, ${z.lon.toFixed(6)}</div>
@@ -463,8 +554,8 @@
     }`;
 
     const bat = device.battery != null ? `${device.battery}%` : "--";
-    const uart = device.uart || "--";
-    metricBatteryUart.textContent = `${bat} / ${uart}`;
+    const pwr = device.power_save ? "省電力" : (device.uart || "--");
+    metricBatteryUart.textContent = `${bat} / ${pwr}`;
 
     if (device.nearest_distance_m != null) {
       metricDist.textContent = `${device.nearest_distance_m.toFixed(1)} m`;
@@ -472,11 +563,24 @@
       metricDist.textContent = "-- m";
     }
 
+    if (device.sos_active) {
+      sosBanner.classList.remove("hidden");
+      const gText = device.sos_peak_g ? ` (最大 ${device.sos_peak_g}G)` : "";
+      sosDetail.textContent = `${device.device_id} で転倒・衝撃を検知しました${gText}`;
+      playBrowserBeep();
+    } else {
+      sosBanner.classList.add("hidden");
+    }
+
     if (device.in_zone) {
       alertBanner.classList.remove("hidden");
+      const isExitAlert = device.triggered_mode === "exit";
+      alertTitle.textContent = isExitAlert
+        ? "安全圏から離脱中（ブザー鳴動）"
+        : "範囲内に侵入中（ブザー鳴動）";
       alertDetail.textContent = device.nearest_zone_name
         ? `対象: ${device.nearest_zone_name}（中心から ${device.nearest_distance_m?.toFixed(1)} m）`
-        : "設定した円形エリア内に入っています";
+        : "設定した円形エリアの警告条件に一致しています";
       playBrowserBeep();
     } else {
       alertBanner.classList.add("hidden");
@@ -535,6 +639,7 @@
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "snapshot") {
+          activePublicUrl = msg.public_url || null;
           renderServerIps(msg.server_ips);
           zones = msg.zones || [];
           const historyLatLngs = (msg.history || []).map((p) => [p.lat, p.lon]);
@@ -551,8 +656,17 @@
         } else if (msg.type === "device") {
           renderDevice(msg.device, false);
         } else if (msg.type === "zone_alert") {
-          const verb = msg.event === "enter" ? "侵入" : "退出";
-          showToast(`[アラート] ${msg.zone_name} へ${verb}しました`);
+          const verb =
+            msg.event === "exit_breach" ? "から離脱" :
+            msg.event === "cleared" ? "の警告解除" : "へ侵入";
+          showToast(`[アラート] ${msg.zone_name} ${verb}`);
+        } else if (msg.type === "sos_alert") {
+          if (msg.active) {
+            showToast(`【緊急SOS】${msg.device_id} で転倒・衝撃検知 (${msg.peak_g}G)`);
+            playBrowserBeep();
+          } else {
+            showToast("SOSアラートが解除されました");
+          }
         } else if (msg.type === "history_cleared") {
           trackPolyline.setLatLngs([]);
         }

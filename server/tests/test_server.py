@@ -171,3 +171,95 @@ def test_token_authentication_for_remote_mode(tmp_path: Path) -> None:
         snap = ws.receive_json()
         assert snap["type"] == "snapshot"
         assert snap["auth_required"] is True
+
+
+def test_exit_mode_geofence_and_imu_sos_alerts(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "exit_sos.db", api_token="")
+    client = TestClient(app)
+
+    # Create an EXIT (safe-zone / wander) circular fence of 20m radius
+    res = client.post(
+        "/api/zones",
+        json={
+            "name": "安全圏テスト",
+            "lat": 35.681236,
+            "lon": 139.767125,
+            "radius_m": 20.0,
+            "enabled": True,
+            "mode": "exit",
+        },
+    )
+    assert res.status_code == 201
+    assert res.json()["zone"]["mode"] == "exit"
+
+    with client.websocket_connect("/ws/ui") as ui_ws:
+        _ = ui_ws.receive_json()  # snapshot
+        with client.websocket_connect("/ws/m5") as m5_ws:
+            _ = m5_ws.receive_json()  # initial zones
+            _ = ui_ws.receive_json()  # device online
+
+            # Inside safe zone -> no alert
+            m5_ws.send_json(
+                {
+                    "type": "pos",
+                    "device_id": "m5-plus2",
+                    "fix": True,
+                    "lat": 35.681236,
+                    "lon": 139.767125,
+                    "sats": 10,
+                    "hdop": 1.0,
+                    "power_save": True,
+                }
+            )
+            ack_in = m5_ws.receive_json()
+            assert ack_in["in_zone"] is False
+            pos_in = ui_ws.receive_json()
+            assert pos_in["device"]["power_save"] is True
+
+            # Move 35m north (outside safe zone) -> EXIT BREACH alert!
+            m5_ws.send_json(
+                {
+                    "type": "pos",
+                    "device_id": "m5-plus2",
+                    "fix": True,
+                    "lat": 35.681550,
+                    "lon": 139.767125,
+                    "sats": 10,
+                    "hdop": 1.0,
+                    "power_save": False,
+                }
+            )
+            ack_out = m5_ws.receive_json()
+            assert ack_out["in_zone"] is True
+            pos_out = ui_ws.receive_json()
+            assert pos_out["device"]["triggered_mode"] == "exit"
+            exit_alert = ui_ws.receive_json()
+            assert exit_alert["type"] == "zone_alert"
+            assert exit_alert["event"] == "exit_breach"
+
+            # M5 triggers IMU Fall SOS
+            m5_ws.send_json(
+                {
+                    "type": "sos",
+                    "device_id": "m5-plus2",
+                    "active": True,
+                    "reason": "fall",
+                    "peak_g": 3.7,
+                }
+            )
+            sos_ack = m5_ws.receive_json()
+            assert sos_ack["type"] == "sos_ack"
+            assert sos_ack["active"] is True
+            _dev_sos = ui_ws.receive_json()
+            sos_msg = ui_ws.receive_json()
+            assert sos_msg["type"] == "sos_alert"
+            assert sos_msg["active"] is True
+            assert sos_msg["peak_g"] == 3.7
+
+            # Clear SOS remotely from PC/Android
+            clr = client.post("/api/sos/clear", json={})
+            assert clr.status_code == 200
+            m5_clr = m5_ws.receive_json()
+            assert m5_clr["type"] == "sos_clear"
+            _ui_sos_clr = ui_ws.receive_json()
+            _ui_dev_clr = ui_ws.receive_json()

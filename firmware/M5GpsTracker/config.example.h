@@ -30,8 +30,13 @@ static const int MANUAL_GPS_RX_PIN = 33;
 static const int MANUAL_GPS_TX_PIN = 32;
 static const uint32_t MANUAL_GPS_BAUD = 9600;
 
-// 4. 動作パラメータ
-static const uint32_t SEND_INTERVAL_MS = 1000;
-static const uint8_t SPEAKER_VOLUME = 255;
+// 4. 動作パラメータ（省電力・転倒SOS含む）
+static const uint32_t SEND_INTERVAL_MS = 1000;      // 移動時の座標送信間隔 (ms)
+static const uint32_t IDLE_SEND_INTERVAL_MS = 5000; // 静止時の省電力送信間隔 (ms)
+static const uint32_t SCREEN_SLEEP_MS = 30000;      // 無操作時の画面自動消灯 (ms)
+static const uint8_t SPEAKER_VOLUME = 255;          // ブザー音量 (0〜255、255=最大)
 static const int MIN_FIX_SATS = 3;
 static const double MAX_VALID_HDOP = 10.0;
+static const bool ENABLE_FALL_SOS = true;           // 内蔵6軸IMUによる転倒・強衝撃SOS検知
+static const float FALL_IMPACT_G = 2.8f;            // 衝撃検知しきい値 (G)
+static const char* SETUP_AP_SSID = "GeoRing-Setup"; // スマホ設定ポータル用AP名

@@ -9,6 +9,7 @@ from typing import Optional
 
 EARTH_RADIUS_M = 6_371_000.0
 DEFAULT_HYSTERESIS_M = 3.0
+VALID_ZONE_MODES = ("enter", "exit")
 
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -26,6 +27,11 @@ def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
     return EARTH_RADIUS_M * c
 
 
+def normalize_zone_mode(mode: Optional[str]) -> str:
+    m = (mode or "enter").strip().lower()
+    return m if m in VALID_ZONE_MODES else "enter"
+
+
 @dataclass
 class CircleZone:
     id: int
@@ -35,6 +41,7 @@ class CircleZone:
     radius_m: float
     enabled: bool
     created_at: int
+    mode: str = "enter"  # "enter" (warn inside) | "exit" (warn outside / wander alert)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -42,7 +49,8 @@ class CircleZone:
 
 @dataclass
 class GeofenceEvaluation:
-    in_zone: bool
+    in_zone: bool  # True when ANY enabled zone is currently triggered (enter inside OR exit outside)
+    triggered_mode: Optional[str]  # "enter" | "exit" | None
     nearest_zone_id: Optional[int]
     nearest_zone_name: Optional[str]
     nearest_distance_m: Optional[float]
@@ -55,51 +63,76 @@ def evaluate_zones(
     zones: list[CircleZone],
     currently_in_zone: bool = False,
     hysteresis_m: float = DEFAULT_HYSTERESIS_M,
+    currently_matched_ids: Optional[set[int]] = None,
 ) -> GeofenceEvaluation:
     """
-    Evaluate whether (lat, lon) is inside any enabled circular zone.
-    Uses hysteresis to prevent rapid buzzer chatter near the circle boundary:
-    - Enter when distance <= radius_m
-    - Exit only when distance >= radius_m + hysteresis_m
+    Evaluate all enabled circular zones with hysteresis:
+    - mode == "enter": triggers when distance <= radius_m; clears when distance > radius_m + hysteresis_m
+    - mode == "exit":  triggers when distance > radius_m;  clears when distance <= max(0, radius_m - hysteresis_m)
     """
     enabled_zones = [z for z in zones if z.enabled]
     if not enabled_zones:
         return GeofenceEvaluation(
             in_zone=False,
+            triggered_mode=None,
             nearest_zone_id=None,
             nearest_zone_name=None,
             nearest_distance_m=None,
             matched_zone_ids=[],
         )
 
+    matched_ids: list[int] = []
+    triggered_zone: Optional[CircleZone] = None
+    triggered_dist = float("inf")
+
     nearest_zone: Optional[CircleZone] = None
     nearest_margin = float("inf")
     nearest_dist = float("inf")
-    matched_ids: list[int] = []
 
     for zone in enabled_zones:
         dist = haversine_meters(lat, lon, zone.lat, zone.lon)
-        margin = dist - zone.radius_m
+        mode = normalize_zone_mode(zone.mode)
+        was_triggered = (
+            zone.id in currently_matched_ids
+            if currently_matched_ids is not None
+            else currently_in_zone
+        )
+
+        if mode == "exit":
+            clear_threshold = max(0.0, zone.radius_m - hysteresis_m)
+            is_triggered = dist > (clear_threshold if was_triggered else zone.radius_m)
+            margin = abs(dist - zone.radius_m)
+        else:
+            threshold = zone.radius_m + (hysteresis_m if was_triggered else 0.0)
+            is_triggered = dist <= threshold
+            margin = dist - zone.radius_m
+
+        if is_triggered:
+            matched_ids.append(zone.id)
+            if dist < triggered_dist:
+                triggered_dist = dist
+                triggered_zone = zone
+
         if margin < nearest_margin:
             nearest_margin = margin
             nearest_zone = zone
             nearest_dist = dist
 
-        threshold = zone.radius_m + (hysteresis_m if currently_in_zone else 0.0)
-        if dist <= threshold:
-            matched_ids.append(zone.id)
+    focus_zone = triggered_zone or nearest_zone
+    focus_dist = triggered_dist if triggered_zone is not None else nearest_dist
 
     return GeofenceEvaluation(
         in_zone=len(matched_ids) > 0,
-        nearest_zone_id=nearest_zone.id if nearest_zone else None,
-        nearest_zone_name=nearest_zone.name if nearest_zone else None,
-        nearest_distance_m=round(nearest_dist, 2) if nearest_zone else None,
+        triggered_mode=normalize_zone_mode(triggered_zone.mode) if triggered_zone else None,
+        nearest_zone_id=focus_zone.id if focus_zone else None,
+        nearest_zone_name=focus_zone.name if focus_zone else None,
+        nearest_distance_m=round(focus_dist, 2) if focus_zone else None,
         matched_zone_ids=matched_ids,
     )
 
 
 class TrackerStore:
-    """Lightweight SQLite store for circular geofence zones and GPS track history."""
+    """Lightweight SQLite store for circular geofence zones, GPS history, and SOS alerts."""
 
     def __init__(self, db_path: Path):
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -122,6 +155,7 @@ class TrackerStore:
                     lon REAL NOT NULL,
                     radius_m REAL NOT NULL,
                     enabled INTEGER NOT NULL DEFAULT 1,
+                    mode TEXT NOT NULL DEFAULT 'enter',
                     created_at INTEGER NOT NULL
                 );
 
@@ -141,13 +175,31 @@ class TrackerStore:
 
                 CREATE INDEX IF NOT EXISTS idx_track_recorded_at
                     ON track_points(recorded_at DESC);
+
+                CREATE TABLE IF NOT EXISTS sos_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    peak_g REAL NOT NULL DEFAULT 0.0,
+                    lat REAL NULL,
+                    lon REAL NULL,
+                    acknowledged INTEGER NOT NULL DEFAULT 0,
+                    recorded_at INTEGER NOT NULL
+                );
                 """
             )
+            # Safe schema migration for existing DBs created before 'mode' existed
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(zones)").fetchall()
+            }
+            if "mode" not in cols:
+                conn.execute("ALTER TABLE zones ADD COLUMN mode TEXT NOT NULL DEFAULT 'enter'")
 
     def list_zones(self) -> list[CircleZone]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, name, lat, lon, radius_m, enabled, created_at FROM zones ORDER BY id ASC"
+                "SELECT id, name, lat, lon, radius_m, enabled, mode, created_at FROM zones ORDER BY id ASC"
             ).fetchall()
         return [
             CircleZone(
@@ -157,22 +209,30 @@ class TrackerStore:
                 lon=float(r["lon"]),
                 radius_m=float(r["radius_m"]),
                 enabled=bool(r["enabled"]),
+                mode=normalize_zone_mode(r["mode"]),
                 created_at=int(r["created_at"]),
             )
             for r in rows
         ]
 
     def create_zone(
-        self, name: str, lat: float, lon: float, radius_m: float, enabled: bool = True
+        self,
+        name: str,
+        lat: float,
+        lon: float,
+        radius_m: float,
+        enabled: bool = True,
+        mode: str = "enter",
     ) -> CircleZone:
         now = int(time.time() * 1000)
+        norm_mode = normalize_zone_mode(mode)
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO zones (name, lat, lon, radius_m, enabled, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO zones (name, lat, lon, radius_m, enabled, mode, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (name.strip(), lat, lon, radius_m, 1 if enabled else 0, now),
+                (name.strip(), lat, lon, radius_m, 1 if enabled else 0, norm_mode, now),
             )
             zone_id = int(cur.lastrowid)
         return CircleZone(
@@ -182,6 +242,7 @@ class TrackerStore:
             lon=lon,
             radius_m=radius_m,
             enabled=enabled,
+            mode=norm_mode,
             created_at=now,
         )
 
@@ -193,10 +254,11 @@ class TrackerStore:
         lon: Optional[float] = None,
         radius_m: Optional[float] = None,
         enabled: Optional[bool] = None,
+        mode: Optional[str] = None,
     ) -> Optional[CircleZone]:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, name, lat, lon, radius_m, enabled, created_at FROM zones WHERE id = ?",
+                "SELECT id, name, lat, lon, radius_m, enabled, mode, created_at FROM zones WHERE id = ?",
                 (zone_id,),
             ).fetchone()
             if row is None:
@@ -207,14 +269,15 @@ class TrackerStore:
             new_lon = float(lon) if lon is not None else float(row["lon"])
             new_radius = float(radius_m) if radius_m is not None else float(row["radius_m"])
             new_enabled = bool(enabled) if enabled is not None else bool(row["enabled"])
+            new_mode = normalize_zone_mode(mode) if mode is not None else normalize_zone_mode(row["mode"])
 
             conn.execute(
                 """
                 UPDATE zones
-                SET name = ?, lat = ?, lon = ?, radius_m = ?, enabled = ?
+                SET name = ?, lat = ?, lon = ?, radius_m = ?, enabled = ?, mode = ?
                 WHERE id = ?
                 """,
-                (new_name, new_lat, new_lon, new_radius, 1 if new_enabled else 0, zone_id),
+                (new_name, new_lat, new_lon, new_radius, 1 if new_enabled else 0, new_mode, zone_id),
             )
             return CircleZone(
                 id=zone_id,
@@ -223,6 +286,7 @@ class TrackerStore:
                 lon=new_lon,
                 radius_m=new_radius,
                 enabled=new_enabled,
+                mode=new_mode,
                 created_at=int(row["created_at"]),
             )
 
@@ -319,3 +383,33 @@ class TrackerStore:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM track_points")
             return cur.rowcount
+
+    def record_sos_event(
+        self,
+        device_id: str,
+        reason: str,
+        peak_g: float,
+        lat: Optional[float],
+        lon: Optional[float],
+        recorded_at: Optional[int] = None,
+    ) -> dict:
+        ts = recorded_at if recorded_at is not None else int(time.time() * 1000)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO sos_events (device_id, reason, peak_g, lat, lon, acknowledged, recorded_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?)
+                """,
+                (device_id, reason, peak_g, lat, lon, ts),
+            )
+            event_id = int(cur.lastrowid)
+        return {
+            "id": event_id,
+            "device_id": device_id,
+            "reason": reason,
+            "peak_g": round(peak_g, 2),
+            "lat": lat,
+            "lon": lon,
+            "acknowledged": False,
+            "recorded_at": ts,
+        }

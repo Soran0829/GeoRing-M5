@@ -24,9 +24,20 @@
         <span id="m5StatusBadge" class="badge badge-offline">M5 未接続</span>
       </header>
 
-      <!-- In-Zone Alert Banner -->
+      <!-- SOS Emergency Alert Banner -->
+      <div id="sosBanner" class="sos-banner hidden">
+        <div class="sos-header">
+          <div>
+            <div class="alert-title">【緊急SOS】転倒・強い衝撃を検知！</div>
+            <div id="sosDetail" class="alert-detail"></div>
+          </div>
+          <button id="clearSosBtn" class="btn btn-sos-clear" type="button">SOS解除</button>
+        </div>
+      </div>
+
+      <!-- In-Zone / Exit-Breach Alert Banner -->
       <div id="alertBanner" class="alert-banner hidden">
-        <div class="alert-title">範囲内に侵入中（ブザー鳴動）</div>
+        <div id="alertTitle" class="alert-title">範囲内に侵入中（ブザー鳴動）</div>
         <div id="alertDetail" class="alert-detail"></div>
       </div>
 
@@ -37,8 +48,13 @@
           <span id="wsUiBadge" class="pill pill-muted">UI接続中...</span>
         </div>
         <div id="serverIpList" class="ip-list">検出中...</div>
+        <div class="button-row">
+          <button id="showQrBtn" class="btn btn-outline full-width" type="button">
+            スマホ連携QRコードを表示
+          </button>
+        </div>
         <p class="hint">
-          Windowsモバイルホットスポット(2.4GHz)使用時は通常 <code>192.168.137.1</code> になります。
+          Androidアプリの「QRコードで自動入力」から読み込むとURLとトークンが一括設定されます。
         </p>
       </section>
 
@@ -102,7 +118,15 @@
         <form id="zoneForm" class="zone-form">
           <label class="field">
             <span>エリア名</span>
-            <input id="zoneNameInput" type="text" placeholder="例: 危険エリアA / 集合地点" required maxlength="60" />
+            <input id="zoneNameInput" type="text" placeholder="例: 危険エリアA / 安全圏B" required maxlength="60" />
+          </label>
+
+          <label class="field">
+            <span>アラート条件</span>
+            <select id="zoneModeSelect">
+              <option value="enter" selected>侵入アラート（円の中に入ったら鳴る）</option>
+              <option value="exit">離脱アラート（円の外に出たら鳴る・迷子防止）</option>
+            </select>
           </label>
 
           <div class="field-row">
@@ -158,6 +182,9 @@
           <button id="clearTrackBtn" class="btn btn-outline" type="button">軌跡クリア</button>
         </div>
         <div class="button-row">
+          <button id="simSosBtn" class="btn btn-danger" type="button">転倒SOS通知テスト</button>
+        </div>
+        <div class="button-row">
           <a href="/api/history.csv" class="btn btn-outline full-width link-btn" download>
             GPS履歴をCSVダウンロード
           </a>
@@ -173,11 +200,31 @@
     </main>
   </div>
 
+  <!-- QR Connection Modal -->
+  <div id="qrModalBackdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="card-title-row">
+        <h2>スマホ連携 QRコード</h2>
+        <button id="closeQrBtn" class="btn btn-outline" style="flex:0;padding:4px 10px;" type="button">閉じる</button>
+      </div>
+      <p class="hint" style="margin-top:0;margin-bottom:10px;">
+        Androidアプリの「設定 → QRコードで自動入力」で読み込んでください。
+      </p>
+      <label class="field" style="margin-bottom:12px;">
+        <span>接続URLを選択 / 編集</span>
+        <input id="qrUrlInput" type="text" />
+      </label>
+      <div id="qrCodeBox" class="qr-box"></div>
+      <div id="qrPayloadPreview" class="mono small-muted" style="word-break:break-all;margin-top:10px;"></div>
+    </div>
+  </div>
+
   <script
     src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
     integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
     crossorigin=""
   ></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

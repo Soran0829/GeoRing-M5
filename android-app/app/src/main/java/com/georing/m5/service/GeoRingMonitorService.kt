@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import com.georing.m5.GeoRingApplication
 import com.georing.m5.MainActivity
 import com.georing.m5.R
+import com.georing.m5.data.SosAlertEvent
 import com.georing.m5.data.ZoneAlertEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +49,14 @@ class GeoRingMonitorService : Service() {
             }
         }
 
+        scope.launch {
+            app.repository.sosAlerts.collect { sos ->
+                if (sos.active) {
+                    postSosAlertNotification(sos)
+                }
+            }
+        }
+
         return START_STICKY
     }
 
@@ -78,13 +87,11 @@ class GeoRingMonitorService : Service() {
     }
 
     private fun postZoneAlertNotification(alert: ZoneAlertEvent) {
-        val isEnter = alert.event == "enter"
-        val title = if (isEnter) "【警告】エリア侵入を検知！" else "エリア退出"
         val distText = alert.distanceM?.let { String.format("%.1fm", it) } ?: ""
-        val body = if (isEnter) {
-            "${alert.deviceId} が「${alert.zoneName}」に入りました ($distText)"
-        } else {
-            "${alert.deviceId} が「${alert.zoneName}」から出ました"
+        val (title, body) = when (alert.event) {
+            "exit_breach" -> "【警告】安全圏から離脱！" to "${alert.deviceId} が「${alert.zoneName}」の外へ出ました ($distText)"
+            "cleared" -> "エリア警告解除" to "${alert.deviceId} の「${alert.zoneName}」警告が解除されました"
+            else -> "【警告】エリア侵入を検知！" to "${alert.deviceId} が「${alert.zoneName}」に入りました ($distText)"
         }
 
         val openIntent = PendingIntent.getActivity(
@@ -106,6 +113,30 @@ class GeoRingMonitorService : Service() {
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify((alert.timestamp % 100000).toInt() + 100, notif)
+    }
+
+    private fun postSosAlertNotification(sos: SosAlertEvent) {
+        val peakStr = if (sos.peakG > 0.0) String.format(" (最大 %.1fG)", sos.peakG) else ""
+        val openIntent = PendingIntent.getActivity(
+            this,
+            2,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notif = NotificationCompat.Builder(this, CHANNEL_ALERT_ID)
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentTitle("【緊急SOS】転倒・強い衝撃を検知！")
+            .setContentText("${sos.deviceId} で転倒/衝撃が発生しました$peakStr。アプリで位置を確認してください。")
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setAutoCancel(true)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setContentIntent(openIntent)
+            .build()
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(9999, notif)
     }
 
     private fun createNotificationChannels() {

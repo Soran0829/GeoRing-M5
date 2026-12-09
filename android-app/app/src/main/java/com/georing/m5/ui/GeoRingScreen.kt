@@ -1,6 +1,7 @@
 package com.georing.m5.ui
 
 import android.graphics.Color as AndroidColor
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -70,7 +72,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.georing.m5.data.CircleZone
 import com.georing.m5.data.GeoRingRepository
+import com.georing.m5.data.ServerConfig
 import com.georing.m5.data.WsConnectionState
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.launch
 import org.osmdroid.events.MapEventsReceiver
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
@@ -142,6 +147,31 @@ fun GeoRingScreen(
     var useGsiMap by remember { mutableStateOf(false) }
     var mapFocusTarget by remember { mutableStateOf<GeoPoint?>(null) }
     var autoFollow by remember { mutableStateOf(true) }
+
+    val qrScannerLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val raw = result.contents
+        if (!raw.isNullOrBlank()) {
+            val parsed = ServerConfig.parseQrPayload(raw)
+            if (parsed != null) {
+                repository.updateConfigAndReconnect(parsed.serverUrl, parsed.apiToken)
+                showSettingsDialog = false
+            } else {
+                scope.launch {
+                    snackbarHostState.showSnackbar("GeoRing-M5用のQRコードではありません")
+                }
+            }
+        }
+    }
+
+    fun launchQrScanner() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("PC画面の GeoRing-M5 接続QRコードを読み取ってください")
+            setBeepEnabled(true)
+            setOrientationLocked(false)
+        }
+        qrScannerLauncher.launch(options)
+    }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage
@@ -222,6 +252,49 @@ fun GeoRingScreen(
                 .padding(innerPadding)
                 .navigationBarsPadding()
         ) {
+            if (state.device.sosActive) {
+                Surface(
+                    color = Color(0xFF7F1D1D),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "【緊急SOS】転倒・衝撃を検知！",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            val peakStr = state.device.sosPeakG?.let {
+                                String.format(Locale.US, "最大 %.1fG", it)
+                            } ?: ""
+                            Text(
+                                text = "${state.device.deviceId} $peakStr",
+                                color = Color(0xFFFECACA),
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        Button(
+                            onClick = { scope.launch { repository.clearSos() } },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color.White,
+                                contentColor = Color(0xFF7F1D1D)
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("SOS解除", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+
             if (state.device.inZone) {
                 Surface(
                     color = AlertRed,
@@ -234,8 +307,9 @@ fun GeoRingScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val prefix = if (state.device.triggeredMode == "exit") "安全圏から離脱中" else "エリア侵入中"
                         Text(
-                            text = "エリア侵入中: ${state.device.nearestZoneName ?: "設定円"}",
+                            text = "$prefix: ${state.device.nearestZoneName ?: "設定円"}",
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
                             style = MaterialTheme.typography.bodyMedium
@@ -345,8 +419,11 @@ fun GeoRingScreen(
                                 } ?: "--"
                             )
                             MiniMetric(
-                                label = "バッテリー",
-                                value = state.device.battery?.let { "$it%" } ?: "--"
+                                label = "電源 / モード",
+                                value = buildString {
+                                    append(state.device.battery?.let { "$it%" } ?: "--")
+                                    if (state.device.powerSave) append(" 省電")
+                                }
                             )
                             MiniMetric(
                                 label = "速度",
@@ -479,6 +556,7 @@ fun GeoRingScreen(
             autoFollow = autoFollow,
             monitorRunning = state.isMonitorServiceRunning,
             onDismiss = { showSettingsDialog = false },
+            onScanQr = { launchQrScanner() },
             onSave = { url, token, follow ->
                 autoFollow = follow
                 repository.updateConfigAndReconnect(url, token)
@@ -493,9 +571,9 @@ fun GeoRingScreen(
             point = point,
             defaultName = "エリア ${state.zones.size + 1}",
             onDismiss = { pendingZonePoint = null },
-            onConfirm = { name, radius ->
+            onConfirm = { name, radius, mode ->
                 scope.launch {
-                    repository.createZone(name, point.latitude, point.longitude, radius)
+                    repository.createZone(name, point.latitude, point.longitude, radius, mode)
                 }
                 pendingZonePoint = null
             }
@@ -565,19 +643,23 @@ private fun GeoRingOsmMap(
             // Draw circular geofences
             zones.forEach { z ->
                 val matched = z.id in matchedZoneIds
+                val isExit = z.mode == "exit"
                 val strokeColor = when {
                     !z.enabled -> AndroidColor.GRAY
                     matched -> AndroidColor.rgb(220, 38, 38)
+                    isExit -> AndroidColor.rgb(22, 163, 74)
                     else -> AndroidColor.rgb(37, 99, 235)
                 }
                 val fillColor = when {
                     !z.enabled -> AndroidColor.argb(20, 156, 163, 175)
                     matched -> AndroidColor.argb(72, 220, 38, 38)
+                    isExit -> AndroidColor.argb(38, 22, 163, 74)
                     else -> AndroidColor.argb(40, 37, 99, 235)
                 }
+                val modePrefix = if (isExit) "[離脱] " else "[侵入] "
                 val polygon = Polygon(map).apply {
                     points = Polygon.pointsAsCircle(GeoPoint(z.lat, z.lon), z.radiusM)
-                    title = "${z.name} (${z.radiusM.roundToInt()}m)"
+                    title = "$modePrefix${z.name} (${z.radiusM.roundToInt()}m)"
                     outlinePaint.color = strokeColor
                     outlinePaint.strokeWidth = if (matched) 6f else 4f
                     fillPaint.color = fillColor
@@ -657,8 +739,9 @@ private fun ZoneCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
+                val modeTag = if (zone.mode == "exit") "[離脱]" else "[侵入]"
                 Text(
-                    text = "${zone.name}  (半径 ${zone.radiusM.roundToInt()}m)",
+                    text = "$modeTag ${zone.name}  (半径 ${zone.radiusM.roundToInt()}m)",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -687,10 +770,11 @@ private fun AddZoneDialog(
     point: GeoPoint,
     defaultName: String,
     onDismiss: () -> Unit,
-    onConfirm: (String, Double) -> Unit
+    onConfirm: (String, Double, String) -> Unit
 ) {
     var name by remember { mutableStateOf(defaultName) }
     var radius by remember { mutableFloatStateOf(20f) }
+    var mode by remember { mutableStateOf("enter") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -710,6 +794,25 @@ private fun AddZoneDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "アラート条件",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = NeutralInk
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = mode == "enter",
+                            onClick = { mode = "enter" },
+                            label = { Text("侵入で鳴る") }
+                        )
+                        FilterChip(
+                            selected = mode == "exit",
+                            onClick = { mode = "exit" },
+                            label = { Text("離脱で鳴る") }
+                        )
+                    }
+                }
                 Column {
                     Text(
                         text = "半径: ${radius.roundToInt()} m",
@@ -726,7 +829,7 @@ private fun AddZoneDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(name.trim().ifBlank { defaultName }, radius.toDouble()) },
+                onClick = { onConfirm(name.trim().ifBlank { defaultName }, radius.toDouble(), mode) },
                 colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
             ) {
                 Text("登録してM5へ同期")
@@ -747,6 +850,7 @@ private fun ConnectionSettingsDialog(
     autoFollow: Boolean,
     monitorRunning: Boolean,
     onDismiss: () -> Unit,
+    onScanQr: () -> Unit,
     onSave: (String, String, Boolean) -> Unit,
     onToggleMonitor: (Boolean) -> Unit
 ) {
@@ -760,6 +864,20 @@ private fun ConnectionSettingsDialog(
         title = { Text("サーバー接続設定") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = onScanQr,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = NeutralInk)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.QrCodeScanner,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("QRコードで自動入力")
+                }
                 OutlinedTextField(
                     value = url,
                     onValueChange = { url = it },

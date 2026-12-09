@@ -65,6 +65,7 @@ def run_cloudflare_tunnel(port: int, token: str) -> None:
         if match and not printed:
             printed = True
             public_url = match.group(0)
+            os.environ["GEORING_PUBLIC_URL"] = public_url
             host_only = public_url.replace("https://", "")
             print()
             print("================================================================")
@@ -72,7 +73,8 @@ def run_cloudflare_tunnel(port: int, token: str) -> None:
             print(f"  Android App Server URL : {public_url}")
             print(f"  API Token              : {token}")
             print(f"  Browser Dashboard URL  : {public_url}/?token={token}")
-            print("  --- M5StickC Plus2 config.h ---")
+            print("  (管理画面の「スマホ連携QRを表示」からスマホで読み込めます)")
+            print("  --- M5StickC Plus2 config.h / Setup Portal ---")
             print(f'  SERVER_HOST      = "{host_only}";')
             print("  SERVER_PORT      = 443;")
             print("  SERVER_USE_TLS   = true;")

@@ -43,6 +43,9 @@ class GeoRingRepository(context: Context) {
     private val _alerts = MutableSharedFlow<ZoneAlertEvent>(extraBufferCapacity = 16)
     val alerts: SharedFlow<ZoneAlertEvent> = _alerts.asSharedFlow()
 
+    private val _sosAlerts = MutableSharedFlow<SosAlertEvent>(extraBufferCapacity = 8)
+    val sosAlerts: SharedFlow<SosAlertEvent> = _sosAlerts.asSharedFlow()
+
     private var webSocket: WebSocket? = null
     private var reconnectJob: Job? = null
     private var shouldStayConnected: Boolean = false
@@ -204,6 +207,7 @@ class GeoRingRepository(context: Context) {
             "zone_alert" -> {
                 val alert = ZoneAlertEvent(
                     event = obj.optString("event", "enter"),
+                    mode = obj.optString("mode", "enter"),
                     deviceId = obj.optString("device_id", "m5-plus2"),
                     zoneName = obj.optString("zone_name", "エリア"),
                     distanceM = if (obj.isNull("distance_m")) null else obj.optDouble("distance_m"),
@@ -212,13 +216,30 @@ class GeoRingRepository(context: Context) {
                 _alerts.tryEmit(alert)
             }
 
+            "sos_alert" -> {
+                val sos = SosAlertEvent(
+                    active = obj.optBoolean("active", true),
+                    deviceId = obj.optString("device_id", "m5-plus2"),
+                    reason = obj.optString("reason", "fall"),
+                    peakG = obj.optDouble("peak_g", 0.0),
+                    timestamp = obj.optLong("timestamp", System.currentTimeMillis())
+                )
+                _sosAlerts.tryEmit(sos)
+            }
+
             "history_cleared" -> {
                 _state.update { it.copy(history = emptyList()) }
             }
         }
     }
 
-    suspend fun createZone(name: String, lat: Double, lon: Double, radiusM: Double): Result<Unit> =
+    suspend fun createZone(
+        name: String,
+        lat: Double,
+        lon: Double,
+        radiusM: Double,
+        mode: String = "enter"
+    ): Result<Unit> =
         postJson(
             path = "/api/zones",
             body = JSONObject().apply {
@@ -227,8 +248,16 @@ class GeoRingRepository(context: Context) {
                 put("lon", lon)
                 put("radius_m", radiusM)
                 put("enabled", true)
+                put("mode", mode)
             },
-            successMsg = "「$name」を登録してM5へ同期しました"
+            successMsg = "「$name」(${if (mode == "exit") "離脱" else "侵入"}) を登録しM5へ同期しました"
+        )
+
+    suspend fun clearSos(): Result<Unit> =
+        postJson(
+            path = "/api/sos/clear",
+            body = JSONObject(),
+            successMsg = "SOSアラートを解除しました"
         )
 
     suspend fun toggleZone(zone: CircleZone): Result<Unit> =
@@ -334,7 +363,12 @@ class GeoRingRepository(context: Context) {
             battery = if (obj.isNull("battery")) null else obj.optInt("battery"),
             uart = if (obj.isNull("uart")) null else obj.optString("uart"),
             muted = obj.optBoolean("muted", false),
+            powerSave = obj.optBoolean("power_save", false),
+            sosActive = obj.optBoolean("sos_active", false),
+            sosReason = if (obj.isNull("sos_reason")) null else obj.optString("sos_reason"),
+            sosPeakG = if (obj.isNull("sos_peak_g")) null else obj.optDouble("sos_peak_g"),
             inZone = obj.optBoolean("in_zone", false),
+            triggeredMode = if (obj.isNull("triggered_mode")) null else obj.optString("triggered_mode"),
             nearestZoneName = if (obj.isNull("nearest_zone_name")) null else obj.optString("nearest_zone_name"),
             nearestDistanceM = if (obj.isNull("nearest_distance_m")) null else obj.optDouble("nearest_distance_m"),
             matchedZoneIds = matched,
@@ -353,7 +387,8 @@ class GeoRingRepository(context: Context) {
                 lat = o.optDouble("lat"),
                 lon = o.optDouble("lon"),
                 radiusM = o.optDouble("radius_m", 20.0),
-                enabled = o.optBoolean("enabled", true)
+                enabled = o.optBoolean("enabled", true),
+                mode = o.optString("mode", "enter")
             )
         }
     }

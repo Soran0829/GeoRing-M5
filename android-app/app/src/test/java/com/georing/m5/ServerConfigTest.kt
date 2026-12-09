@@ -2,6 +2,8 @@ package com.georing.m5
 
 import com.georing.m5.data.ServerConfig
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ServerConfigTest {
@@ -26,5 +28,14 @@ class ServerConfigTest {
             apiToken = ""
         )
         assertEquals("ws://192.168.137.1:8000/ws/ui", cfg.buildWebSocketUrl())
+    }
+
+    @Test
+    fun parsesQrUrlFallback() {
+        val parsed = ServerConfig.parseQrPayload("https://demo.trycloudflare.com/?token=abc123")
+        assertNotNull(parsed)
+        assertEquals("https://demo.trycloudflare.com", parsed!!.serverUrl)
+        assertEquals("abc123", parsed.apiToken)
+        assertNull(ServerConfig.parseQrPayload("not-a-valid-qr"))
     }
 }

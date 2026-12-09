@@ -47,6 +47,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
     implementation(libs.osmdroid.android)
+    implementation(libs.zxing.android.embedded)
 
     testImplementation(libs.junit)
 }

@@ -1,5 +1,7 @@
 package com.georing.m5.data
 
+import org.json.JSONObject
+
 data class ServerConfig(
     val serverUrl: String = "http://192.168.137.1:8000",
     val apiToken: String = ""
@@ -26,6 +28,41 @@ data class ServerConfig(
             "$wsBase/ws/ui"
         }
     }
+
+    companion object {
+        fun parseQrPayload(raw: String): ServerConfig? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+
+            // Primary JSON format: {"url":"https://...","token":"..."}
+            if (trimmed.startsWith("{")) {
+                return try {
+                    val obj = JSONObject(trimmed)
+                    val url = obj.optString("url", "").trim()
+                    if (url.isBlank()) return null
+                    val token = obj.optString("token", "").trim()
+                    ServerConfig(serverUrl = url, apiToken = token)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+
+            // Fallback: dashboard URL with ?token=...
+            if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+                val basePart = trimmed.substringBefore("?").trimEnd('/')
+                val queryPart = trimmed.substringAfter("?", "")
+                val token = queryPart
+                    .split("&")
+                    .firstOrNull { it.startsWith("token=") }
+                    ?.substringAfter("token=")
+                    ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+                    ?: ""
+                return ServerConfig(serverUrl = basePart, apiToken = token)
+            }
+
+            return null
+        }
+    }
 }
 
 enum class WsConnectionState {
@@ -41,7 +78,8 @@ data class CircleZone(
     val lat: Double,
     val lon: Double,
     val radiusM: Double,
-    val enabled: Boolean
+    val enabled: Boolean,
+    val mode: String = "enter" // "enter" | "exit"
 )
 
 data class TrackPoint(
@@ -63,7 +101,12 @@ data class DeviceStatus(
     val battery: Int? = null,
     val uart: String? = null,
     val muted: Boolean = false,
+    val powerSave: Boolean = false,
+    val sosActive: Boolean = false,
+    val sosReason: String? = null,
+    val sosPeakG: Double? = null,
     val inZone: Boolean = false,
+    val triggeredMode: String? = null,
     val nearestZoneName: String? = null,
     val nearestDistanceM: Double? = null,
     val matchedZoneIds: Set<Int> = emptySet(),
@@ -72,10 +115,19 @@ data class DeviceStatus(
 )
 
 data class ZoneAlertEvent(
-    val event: String, // "enter" | "exit"
+    val event: String, // "enter" | "exit_breach" | "cleared"
+    val mode: String,  // "enter" | "exit"
     val deviceId: String,
     val zoneName: String,
     val distanceM: Double?,
+    val timestamp: Long
+)
+
+data class SosAlertEvent(
+    val active: Boolean,
+    val deviceId: String,
+    val reason: String,
+    val peakG: Double,
     val timestamp: Long
 )
 

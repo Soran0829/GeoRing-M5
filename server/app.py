@@ -21,6 +21,7 @@ from geofence import (
     DEFAULT_HYSTERESIS_M,
     TrackerStore,
     evaluate_zones,
+    normalize_zone_mode,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -34,6 +35,7 @@ class ZoneCreateRequest(BaseModel):
     lon: float = Field(..., ge=-180.0, le=180.0)
     radius_m: float = Field(..., ge=1.0, le=50000.0)
     enabled: bool = True
+    mode: str = "enter"  # "enter" | "exit"
 
 
 class ZoneUpdateRequest(BaseModel):
@@ -42,6 +44,7 @@ class ZoneUpdateRequest(BaseModel):
     lon: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
     radius_m: Optional[float] = Field(default=None, ge=1.0, le=50000.0)
     enabled: Optional[bool] = None
+    mode: Optional[str] = None
 
 
 class BuzzerTestRequest(BaseModel):
@@ -55,12 +58,22 @@ class MuteRequest(BaseModel):
     device_id: Optional[str] = None
 
 
+class SosAckRequest(BaseModel):
+    device_id: Optional[str] = None
+
+
 class SimulatePositionRequest(BaseModel):
     lat: float = Field(..., ge=-90.0, le=90.0)
     lon: float = Field(..., ge=-180.0, le=180.0)
     sats: int = Field(default=9, ge=0, le=50)
     hdop: float = Field(default=0.9, ge=0.0, le=99.9)
     speed_kmh: float = Field(default=4.2, ge=0.0, le=300.0)
+    device_id: str = "sim-m5"
+
+
+class SimulateSosRequest(BaseModel):
+    reason: str = "fall"
+    peak_g: float = 3.6
     device_id: str = "sim-m5"
 
 
@@ -101,7 +114,12 @@ def _make_default_device(device_id: str = "m5-plus2") -> dict:
         "battery": None,
         "uart": None,
         "muted": False,
+        "power_save": False,
+        "sos_active": False,
+        "sos_reason": None,
+        "sos_peak_g": None,
         "in_zone": False,
+        "triggered_mode": None,
         "nearest_zone_id": None,
         "nearest_zone_name": None,
         "nearest_distance_m": None,
@@ -115,6 +133,7 @@ class ConnectionHub:
     def __init__(self, store: TrackerStore, api_token: Optional[str] = None):
         self.store = store
         self.api_token = api_token.strip() if api_token and api_token.strip() else None
+        self.public_url: Optional[str] = None
         self.m5_sockets: dict[str, WebSocket] = {}
         self.ui_sockets: set[WebSocket] = set()
         self.devices: dict[str, dict] = {"m5-plus2": _make_default_device("m5-plus2")}
@@ -152,6 +171,7 @@ class ConnectionHub:
         return {
             "type": "snapshot",
             "auth_required": self.api_token is not None,
+            "public_url": self.public_url or os.environ.get("GEORING_PUBLIC_URL"),
             "server_ips": detect_local_ips(),
             "hysteresis_m": DEFAULT_HYSTERESIS_M,
             "device": self.device_state,
@@ -219,13 +239,16 @@ class ConnectionHub:
             lat = dev.get("lat")
             lon = dev.get("lon")
             if lat is not None and lon is not None and dev.get("fix"):
+                prev_matched = set(dev.get("matched_zone_ids") or [])
                 ev = evaluate_zones(
                     lat=lat,
                     lon=lon,
                     zones=zones,
                     currently_in_zone=bool(dev.get("in_zone", False)),
+                    currently_matched_ids=prev_matched,
                 )
                 dev["in_zone"] = ev.in_zone
+                dev["triggered_mode"] = ev.triggered_mode
                 dev["nearest_zone_id"] = ev.nearest_zone_id
                 dev["nearest_zone_name"] = ev.nearest_zone_name
                 dev["nearest_distance_m"] = ev.nearest_distance_m
@@ -246,6 +269,9 @@ class ConnectionHub:
         device_id = str(data.get("device_id") or self.primary_device_id or "m5-plus2")
         dev = self.get_or_create_device(device_id)
         prev_in_zone = bool(dev.get("in_zone", False))
+        prev_matched = set(dev.get("matched_zone_ids") or [])
+        prev_zone_name = dev.get("nearest_zone_name")
+        prev_mode = dev.get("triggered_mode")
 
         fix = bool(data.get("fix", True))
         sats = int(data.get("sats", 0) or 0)
@@ -265,6 +291,13 @@ class ConnectionHub:
             dev["uart"] = str(data["uart"])
         if "muted" in data and data["muted"] is not None:
             dev["muted"] = bool(data["muted"])
+        if "power_save" in data and data["power_save"] is not None:
+            dev["power_save"] = bool(data["power_save"])
+        if "sos_active" in data and data["sos_active"] is not None:
+            dev["sos_active"] = bool(data["sos_active"])
+            if not dev["sos_active"]:
+                dev["sos_reason"] = None
+                dev["sos_peak_g"] = None
 
         recorded_point: Optional[dict] = None
         alert_event: Optional[dict] = None
@@ -280,11 +313,13 @@ class ConnectionHub:
                 lon=lon_f,
                 zones=zones,
                 currently_in_zone=prev_in_zone,
+                currently_matched_ids=prev_matched,
             )
 
             dev["lat"] = lat_f
             dev["lon"] = lon_f
             dev["in_zone"] = ev.in_zone
+            dev["triggered_mode"] = ev.triggered_mode
             dev["nearest_zone_id"] = ev.nearest_zone_id
             dev["nearest_zone_name"] = ev.nearest_zone_name
             dev["nearest_distance_m"] = ev.nearest_distance_m
@@ -306,7 +341,8 @@ class ConnectionHub:
             if not prev_in_zone and ev.in_zone:
                 alert_event = {
                     "type": "zone_alert",
-                    "event": "enter",
+                    "event": "exit_breach" if ev.triggered_mode == "exit" else "enter",
+                    "mode": ev.triggered_mode or "enter",
                     "device_id": device_id,
                     "zone_id": ev.nearest_zone_id,
                     "zone_name": ev.nearest_zone_name or "エリア",
@@ -318,10 +354,11 @@ class ConnectionHub:
             elif prev_in_zone and not ev.in_zone:
                 alert_event = {
                     "type": "zone_alert",
-                    "event": "exit",
+                    "event": "cleared",
+                    "mode": prev_mode or "enter",
                     "device_id": device_id,
                     "zone_id": ev.nearest_zone_id,
-                    "zone_name": ev.nearest_zone_name or "エリア",
+                    "zone_name": prev_zone_name or ev.nearest_zone_name or "エリア",
                     "distance_m": ev.nearest_distance_m,
                     "lat": lat_f,
                     "lon": lon_f,
@@ -341,6 +378,52 @@ class ConnectionHub:
             await self.broadcast_ui(alert_event)
 
         return dev
+
+    async def handle_sos_event(self, data: dict) -> dict:
+        now = int(time.time() * 1000)
+        device_id = str(data.get("device_id") or self.primary_device_id or "m5-plus2")
+        dev = self.get_or_create_device(device_id)
+
+        active = bool(data.get("active", True))
+        reason = str(data.get("reason") or "fall")
+        peak_g = float(data.get("peak_g", 0.0) or 0.0)
+        lat = data.get("lat") if data.get("lat") is not None else dev.get("lat")
+        lon = data.get("lon") if data.get("lon") is not None else dev.get("lon")
+
+        dev["sos_active"] = active
+        dev["sos_reason"] = reason if active else None
+        dev["sos_peak_g"] = round(peak_g, 2) if active else None
+        dev["last_seen_at"] = now
+
+        if active:
+            self.store.record_sos_event(
+                device_id=device_id,
+                reason=reason,
+                peak_g=peak_g,
+                lat=float(lat) if lat is not None else None,
+                lon=float(lon) if lon is not None else None,
+                recorded_at=now,
+            )
+
+        payload = {
+            "type": "sos_alert",
+            "active": active,
+            "device_id": device_id,
+            "reason": reason,
+            "peak_g": round(peak_g, 2),
+            "lat": lat,
+            "lon": lon,
+            "timestamp": now,
+        }
+        await self.broadcast_ui(
+            {
+                "type": "device",
+                "device": dev,
+                "devices": list(self.devices.values()),
+            }
+        )
+        await self.broadcast_ui(payload)
+        return payload
 
     async def handle_batch_points(self, data: dict) -> int:
         device_id = str(data.get("device_id") or self.primary_device_id or "m5-plus2")
@@ -468,6 +551,7 @@ def create_app(
             lon=req.lon,
             radius_m=req.radius_m,
             enabled=req.enabled,
+            mode=normalize_zone_mode(req.mode),
         )
         await hub.sync_zones_everywhere()
         return {"zone": zone.to_dict()}
@@ -481,6 +565,7 @@ def create_app(
             lon=req.lon,
             radius_m=req.radius_m,
             enabled=req.enabled,
+            mode=req.mode,
         )
         if zone is None:
             raise HTTPException(status_code=404, detail="Zone not found")
@@ -522,6 +607,35 @@ def create_app(
         )
         return {"sent": sent, "muted": req.muted}
 
+    @app.post("/api/sos/clear", dependencies=[Depends(require_auth)])
+    async def clear_sos(req: SosAckRequest):
+        target_id = req.device_id or hub.primary_device_id
+        dev = hub.get_or_create_device(target_id)
+        dev["sos_active"] = False
+        dev["sos_reason"] = None
+        dev["sos_peak_g"] = None
+        sent = await hub.send_to_m5({"type": "sos_clear"}, device_id=req.device_id)
+        await hub.broadcast_ui(
+            {
+                "type": "sos_alert",
+                "active": False,
+                "device_id": target_id,
+                "reason": "cleared",
+                "peak_g": 0.0,
+                "lat": dev.get("lat"),
+                "lon": dev.get("lon"),
+                "timestamp": int(time.time() * 1000),
+            }
+        )
+        await hub.broadcast_ui(
+            {
+                "type": "device",
+                "device": hub.device_state,
+                "devices": list(hub.devices.values()),
+            }
+        )
+        return {"cleared": True, "sent": sent}
+
     @app.post("/api/simulate/position", dependencies=[Depends(require_auth)])
     async def simulate_position(req: SimulatePositionRequest):
         state = await hub.handle_position_update(
@@ -537,6 +651,18 @@ def create_app(
             simulated=True,
         )
         return {"device": state}
+
+    @app.post("/api/simulate/sos", dependencies=[Depends(require_auth)])
+    async def simulate_sos(req: SimulateSosRequest):
+        payload = await hub.handle_sos_event(
+            {
+                "device_id": req.device_id,
+                "active": True,
+                "reason": req.reason,
+                "peak_g": req.peak_g,
+            }
+        )
+        return {"sos": payload}
 
     @app.get("/api/history", dependencies=[Depends(require_auth)])
     async def get_history(limit: int = 500):
@@ -640,6 +766,13 @@ def create_app(
                             "in_zone": state["in_zone"],
                             "nearest_distance_m": state["nearest_distance_m"],
                         },
+                        device_id=device_id,
+                    )
+                elif msg_type == "sos":
+                    msg.setdefault("device_id", device_id)
+                    sos_res = await hub.handle_sos_event(msg)
+                    await hub.send_to_m5(
+                        {"type": "sos_ack", "active": sos_res["active"]},
                         device_id=device_id,
                     )
                 elif msg_type == "pos_batch":
